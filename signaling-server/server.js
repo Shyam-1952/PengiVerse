@@ -77,9 +77,17 @@ wss.on('connection', socket => {
         send(socket, { type: 'error', error: 'Signaling can only be sent to the paired user' })
         return
       }
-      send(users.get(partnerOf(user)), { ...message, from: user })
+      const destination = users.get(partnerOf(user))
+      if (!destination && message.type === 'offer') {
+        send(socket, { type: 'call_end', from: partnerOf(user), reason: 'Recipient is offline' })
+        return
+      }
+      send(destination, { ...message, from: user })
     }
   })
+
+  socket.isAlive = true
+  socket.on('pong', () => { socket.isAlive = true })
 
   socket.on('close', () => {
     if (!user) return
@@ -93,5 +101,18 @@ wss.on('connection', socket => {
     if (user && users.get(user) === socket) users.delete(user)
   })
 })
+
+const heartbeat = setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.isAlive === false) {
+      client.terminate()
+      continue
+    }
+    client.isAlive = false
+    client.ping()
+  }
+}, 30000)
+
+wss.on('close', () => clearInterval(heartbeat))
 
 console.log(`PengiVerse signaling server listening on ws://0.0.0.0:${port}`)

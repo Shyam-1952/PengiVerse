@@ -3,7 +3,7 @@ import { ArrowUp, CheckCheck, Download, History, LockKeyhole, Maximize2, Mic, Mi
 
 type Role = 'Administrator' | 'Standard User'
 type User = { username: 'Admin' | 'Penguin'; role: Role }
-type Message = { id: string; sender: 'Admin' | 'Penguin'; senderId?: 'Admin' | 'Penguin'; text: string; time: string; sentAt?: number; encrypted: boolean; cipher?: string; iv?: string; status?: 'sending' | 'delivered' | 'failed' }
+type Message = { id: string; sender: 'Admin' | 'Penguin'; senderId?: 'Admin' | 'Penguin'; text: string; time: string; sentAt?: number; encrypted: boolean; cipher?: string; iv?: string; localCipher?: string; localIv?: string; status?: 'sending' | 'delivered' | 'failed' }
 
 const ACCOUNTS: Record<'Admin' | 'Penguin', { role: Role }> = {
   Admin: { role: 'Administrator' },
@@ -89,6 +89,35 @@ function secureContextError() {
   return 'Secure context required. Open the app over HTTPS or from localhost.'
 }
 
+function getIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ]
+  const turnUrl = (import.meta as any).env?.VITE_TURN_URL
+  const turnUsername = (import.meta as any).env?.VITE_TURN_USERNAME
+  const turnCredential = (import.meta as any).env?.VITE_TURN_CREDENTIAL
+  if (turnUrl) {
+    servers.push({
+      urls: turnUrl,
+      ...(turnUsername ? { username: turnUsername } : {}),
+      ...(turnCredential ? { credential: turnCredential } : {}),
+    })
+  }
+  return servers
+}
+
+function partnerOfUser(username: 'Admin' | 'Penguin'): 'Admin' | 'Penguin' {
+  return username === 'Admin' ? 'Penguin' : 'Admin'
+}
+
+function keyFingerprint(jwk: JsonWebKey | undefined): string {
+  if (!jwk?.x || !jwk?.y) return ''
+  return `${jwk.x}.${jwk.y}`
+}
+
 function App() {
   const [user, setUser] = useState<User | null>(null)
   const [username, setUsername] = useState('')
@@ -133,6 +162,13 @@ function App() {
   const recordingAudioContextRef = useRef<AudioContext | null>(null)
   const recordingSourcesRef = useRef<AudioNode[]>([])
   const keyRef = useRef<CryptoKey | null>(null)
+  const localKeyRef = useRef<CryptoKey | null>(null)
+  const partnerKeyFingerprintRef = useRef('')
+  const partnerOnlineRef = useRef(false)
+  const pendingMessagesRef = useRef<any[]>([])
+  const retriedDecryptIdsRef = useRef<Set<string>>(new Set())
+  const pendingOfferRef = useRef<{ offer: RTCSessionDescriptionInit; mode: 'video' | 'audio' } | null>(null)
+  const endCallRef = useRef<(notifyPeer?: boolean, nextStatus?: string) => void>(() => undefined)
   const encryptedStore = useRef<Map<string, { cipher: string; iv: string }>>(new Map())
   const endRef = useRef<HTMLDivElement>(null)
   const signalingRef = useRef<WebSocket | null>(null)
@@ -140,25 +176,131 @@ function App() {
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([])
   const messagesRef = useRef<HTMLDivElement>(null)
   const [shouldFollowMessages, setShouldFollowMessages] = useState(true)
-  const sessionKeyReadyRef = useRef(false)
   const passwordRef = useRef('')
+  const userRef = useRef<User | null>(null)
+
+  useEffect(() => {
+    userRef.current = user
+  }, [user])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
 
   useEffect(() => {
-    if (!user) return
-    loadMessages().then(setMessages).catch(console.error)
-    deriveKey(`${user.username}-liquidcomm-device-key`).then(key => { keyRef.current = key }).catch(console.error)
-  }, [user])
+    const usernameValue = user?.username
+    if (!usernameValue) return
+    let cancelled = false
+    deriveKey(`${usernameValue}-liquidcomm-device-key`)
+      .then(async localKey => {
+        if (cancelled) return
+        localKeyRef.current = localKey
+        const stored = await loadMessages()
+        if (cancelled) return
+        const readable = await Promise.all(stored.map(async item => {
+          if (item.localCipher && item.localIv) {
+            try { return { ...item, text: await decryptText(item.localCipher, item.localIv, localKey) } } catch { return item }
+          }
+          if (item.cipher && item.iv && item.text === 'Encrypted message') {
+            try { return { ...item, text: await decryptText(item.cipher, item.iv, localKey) } } catch { return item }
+          }
+          return item
+        }))
+        if (!cancelled) setMessages(readable)
+      })
+      .catch(console.error)
+    return () => { cancelled = true }
+  }, [user?.username])
 
   useEffect(() => {
     const usernameValue = user?.username
     if (!usernameValue) return
+    const partnerName = partnerOfUser(usernameValue)
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let disposed = false
+
+    const ensureSessionKeyPair = async () => {
+      if (!sessionKeyPairRef.current) {
+        sessionKeyPairRef.current = await createSessionKeyPair()
+      }
+      return sessionKeyPairRef.current
+    }
+
+    const sendKeyExchange = async (ws: WebSocket | null, requestReply: boolean) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return
+      try {
+        const pair = await ensureSessionKeyPair()
+        const publicJwk = await exportPublicKey(pair)
+        ws.send(JSON.stringify({ type: 'key_exchange', to: partnerName, publicKey: publicJwk, requestReply }))
+      } catch (error) {
+        setDeliveryError(error instanceof Error ? error.message : secureContextError())
+      }
+    }
+
+    const saveLocalEncrypted = async (message: Message, plaintext: string) => {
+      if (localKeyRef.current) {
+        try {
+          const localPayload = await encryptText(plaintext, localKeyRef.current)
+          await saveMessage({ ...message, text: 'Encrypted message', localCipher: localPayload.cipher, localIv: localPayload.iv })
+          return
+        } catch { /* fall through */ }
+      }
+      await saveMessage({ ...message, text: 'Encrypted message' })
+    }
+
+    const processIncomingMessage = async (message: any, allowRetryKeyExchange: boolean): Promise<'ok' | 'buffered' | 'failed'> => {
+      if (!keyRef.current) {
+        if (!pendingMessagesRef.current.some(item => item.id === message.id)) {
+          pendingMessagesRef.current = [...pendingMessagesRef.current.slice(-49), message]
+        }
+        await sendKeyExchange(socket, true)
+        return 'buffered'
+      }
+      const existing = await loadMessages()
+      if (existing.some(item => item.id === message.id)) return 'ok'
+      try {
+        const text = await decryptText(message.payload.cipher, message.payload.iv, keyRef.current)
+        const received: Message = {
+          id: message.id,
+          sender: message.from,
+          senderId: message.from,
+          text,
+          time: message.time,
+          sentAt: message.sentAt ?? Date.now(),
+          encrypted: true,
+          cipher: message.payload.cipher,
+          iv: message.payload.iv,
+          status: 'delivered',
+        }
+        setMessages(current => current.some(item => item.id === received.id) ? current : [...current, received])
+        await saveLocalEncrypted(received, text)
+        retriedDecryptIdsRef.current.delete(message.id)
+        return 'ok'
+      } catch {
+        if (allowRetryKeyExchange && !retriedDecryptIdsRef.current.has(message.id)) {
+          retriedDecryptIdsRef.current.add(message.id)
+          if (!pendingMessagesRef.current.some(item => item.id === message.id)) {
+            pendingMessagesRef.current = [...pendingMessagesRef.current.slice(-49), message]
+          }
+          await sendKeyExchange(socket, true)
+          return 'buffered'
+        }
+        setDeliveryError('Could not decrypt a received message. Ask your partner to refresh and reconnect.')
+        return 'failed'
+      }
+    }
+
+    const flushPendingIce = async (peer: RTCPeerConnection) => {
+      if (!peer.remoteDescription || pendingIceRef.current.length === 0) return
+      const candidates = [...pendingIceRef.current]
+      pendingIceRef.current = []
+      for (const candidate of candidates) {
+        try {
+          await peer.addIceCandidate(new RTCIceCandidate(candidate))
+        } catch { /* ignore stale candidate */ }
+      }
+    }
 
     const connect = async () => {
       const url = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
@@ -181,28 +323,29 @@ function App() {
             setUser(current => current && current.role !== message.role ? { ...current, role: message.role } : current)
           }
           setPassword('')
-          if (!sessionKeyPairRef.current) {
-            try {
-              sessionKeyPairRef.current = await createSessionKeyPair()
-            } catch (error) {
-              setDeliveryError(error instanceof Error ? error.message : secureContextError())
-              return
-            }
-          }
-          const publicJwk = await exportPublicKey(sessionKeyPairRef.current)
-          socket?.send(JSON.stringify({ type: 'key_exchange', to: usernameValue === 'Admin' ? 'Penguin' : 'Admin', publicKey: publicJwk }))
+          await sendKeyExchange(socket, true)
         }
         if (message.type === 'auth_error') {
           disposed = true
           passwordRef.current = ''
-          sessionKeyReadyRef.current = false
+          keyRef.current = null
+          partnerKeyFingerprintRef.current = ''
+          pendingMessagesRef.current = []
           setConnectionStatus('Authentication rejected')
           setAuthError(message.error || 'Invalid username or password.')
           setPassword('')
           setUser(null)
         }
         if (message.type === 'presence') {
-          setConnectionStatus(message.online ? 'Partner online' : 'Partner offline')
+          const isOnline = Boolean(message.online)
+          partnerOnlineRef.current = isOnline
+          setConnectionStatus(isOnline ? 'Partner online' : 'Partner offline')
+          if (isOnline) {
+            await sendKeyExchange(socket, true)
+          } else {
+            keyRef.current = null
+            partnerKeyFingerprintRef.current = ''
+          }
         }
         if (message.type === 'delivery') {
           setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'delivered' } : item))
@@ -213,33 +356,35 @@ function App() {
         }
         if (message.type === 'error') setDeliveryError(message.error)
 
-        if (message.type === 'key_exchange' && sessionKeyPairRef.current) {
-          if (sessionKeyReadyRef.current) return
-          keyRef.current = await deriveSessionKey(sessionKeyPairRef.current.privateKey, message.publicKey)
-          sessionKeyReadyRef.current = true
-          const restored = await loadMessages()
-          const readable = await Promise.all(restored.map(async item => {
-            if (!item.cipher || !item.iv) return item
-            try { return { ...item, text: await decryptText(item.cipher, item.iv, keyRef.current!) } } catch { return item }
-          }))
-          setMessages(readable)
+        if (message.type === 'key_exchange' && message.publicKey) {
+          const fingerprint = keyFingerprint(message.publicKey)
+          if (!fingerprint) return
+          try {
+            const pair = await ensureSessionKeyPair()
+            if (fingerprint !== partnerKeyFingerprintRef.current || !keyRef.current) {
+              keyRef.current = await deriveSessionKey(pair.privateKey, message.publicKey)
+              partnerKeyFingerprintRef.current = fingerprint
+              setDeliveryError(current => (
+                current.includes('key') || current.includes('decrypt') ? '' : current
+              ))
+              if (pendingMessagesRef.current.length > 0) {
+                const queued = [...pendingMessagesRef.current]
+                pendingMessagesRef.current = []
+                for (const queuedMessage of queued) {
+                  await processIncomingMessage(queuedMessage, false)
+                }
+              }
+            }
+            if (message.requestReply !== false) {
+              await sendKeyExchange(socket, false)
+            }
+          } catch {
+            setDeliveryError('Failed to establish session encryption key.')
+          }
         }
 
         if (message.type === 'message') {
-          if (!keyRef.current) {
-            setDeliveryError('Session encryption key is not ready')
-            return
-          }
-          const duplicate = await loadMessages()
-          if (duplicate.some(item => item.id === message.id)) return
-          try {
-            const text = await decryptText(message.payload.cipher, message.payload.iv, keyRef.current)
-            const received: Message = { id: message.id, sender: message.from, senderId: message.from, text, time: message.time, sentAt: message.sentAt ?? Date.now(), encrypted: true, cipher: message.payload.cipher, iv: message.payload.iv, status: 'delivered' }
-            setMessages(current => current.some(item => item.id === received.id) ? current : [...current, received])
-            await saveMessage(received)
-          } catch {
-            setDeliveryError('Could not decrypt a received message')
-          }
+          await processIncomingMessage(message, true)
         }
 
         if (message.type === 'offer') {
@@ -247,25 +392,47 @@ function App() {
             signalingRef.current?.send(JSON.stringify({ type: 'call_busy', to: message.from }))
             return
           }
+          pendingIceRef.current = []
+          pendingOfferRef.current = {
+            offer: message.offer,
+            mode: message.mode === 'audio' ? 'audio' : 'video',
+          }
           setCallStatus('Ringing…')
           setCallMode(message.mode === 'audio' ? 'audio' : 'video')
           setIncomingCall(true)
-          ;(window as any).__liquidCommOffer = message.offer
         }
         if (message.type === 'answer' && peerRef.current) {
-          await peerRef.current.setRemoteDescription(message.answer)
-          for (const candidate of pendingIceRef.current) await peerRef.current.addIceCandidate(candidate).catch(() => undefined)
-          pendingIceRef.current = []
+          try {
+            if (peerRef.current.signalingState === 'have-local-offer') {
+              await peerRef.current.setRemoteDescription(new RTCSessionDescription(message.answer))
+              await flushPendingIce(peerRef.current)
+            }
+          } catch {
+            setCallStatus('Failed to apply call answer')
+          }
         }
-        if (message.type === 'ice' && peerRef.current) {
-          if (peerRef.current.remoteDescription) await peerRef.current.addIceCandidate(message.candidate).catch(() => undefined)
-          else pendingIceRef.current.push(message.candidate)
+        if (message.type === 'ice' && message.candidate) {
+          const peer = peerRef.current
+          if (peer && peer.remoteDescription) {
+            try {
+              await peer.addIceCandidate(new RTCIceCandidate(message.candidate))
+            } catch { /* ignore stale candidate */ }
+          } else {
+            pendingIceRef.current.push(message.candidate)
+          }
+        }
+        if (message.type === 'call_accept') {
+          setCallStatus('Connecting…')
+        }
+        if (message.type === 'call_busy') {
+          endCallRef.current(false, 'Partner is busy')
         }
         if (message.type === 'call_reject') {
-          setIncomingCall(false)
-          setCallStatus('Call ended')
+          endCallRef.current(false, 'Call declined')
         }
-        if (message.type === 'call_end') endCall(false)
+        if (message.type === 'call_end') {
+          endCallRef.current(false, 'Call ended')
+        }
       }
 
       socket.onclose = () => {
@@ -308,7 +475,7 @@ function App() {
     setDeliveryError('')
     const key = keyRef.current
     if (!key) {
-      setDeliveryError('Encryption key is not ready. Make sure both users are connected.')
+      setDeliveryError('Waiting for secure session key. Make sure both users are online.')
       return
     }
     if (signalingRef.current?.readyState !== WebSocket.OPEN) {
@@ -320,9 +487,17 @@ function App() {
       const sentAt = Date.now()
       const message: Message = { id: crypto.randomUUID(), sender: user.username, senderId: user.username, text: 'Encrypted message', time: new Date(sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), sentAt, encrypted: true, cipher: payload.cipher, iv: payload.iv, status: 'sending' }
       setMessages(current => [...current, { ...message, text }])
-      await saveMessage({ ...message, text: 'Encrypted message' })
-      signalingRef.current.send(JSON.stringify({ type: 'message', id: message.id, to: user.username === 'Admin' ? 'Penguin' : 'Admin', payload, time: message.time, sentAt }))
-      setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'delivered' } : item))
+      if (localKeyRef.current) {
+        try {
+          const localPayload = await encryptText(text, localKeyRef.current)
+          await saveMessage({ ...message, text: 'Encrypted message', localCipher: localPayload.cipher, localIv: localPayload.iv })
+        } catch {
+          await saveMessage({ ...message, text: 'Encrypted message' })
+        }
+      } else {
+        await saveMessage({ ...message, text: 'Encrypted message' })
+      }
+      signalingRef.current.send(JSON.stringify({ type: 'message', id: message.id, to: partnerOfUser(user.username), payload, time: message.time, sentAt }))
       setDraft('')
     } catch {
       setDeliveryError('Message encryption or delivery failed.')
@@ -348,40 +523,53 @@ function App() {
   }
 
   const startCall = async (mode: 'video' | 'audio') => {
-    const currentUser = user
+    const currentUser = userRef.current ?? user
     if (!currentUser || peerRef.current) return
+    if (signalingRef.current?.readyState !== WebSocket.OPEN) {
+      setDeliveryError('Signaling server is disconnected.')
+      return
+    }
 
-    setCallMode(mode)
+    const pendingOfferEntry = pendingOfferRef.current
+    const effectiveMode = pendingOfferEntry ? pendingOfferEntry.mode : mode
+    const partnerName = partnerOfUser(currentUser.username)
+
+    setCallMode(effectiveMode)
     setCallActive(true)
     setIncomingCall(false)
-    setCallStatus((window as any).__liquidCommOffer ? 'Ringing…' : 'Calling…')
+    setCallStatus(pendingOfferEntry ? 'Connecting…' : 'Calling…')
     setRemoteVideoReady(false)
     setRemoteStream(null)
+    remoteStreamRef.current = new MediaStream()
     setCallSeconds(0)
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: mode === 'video', audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({ video: effectiveMode === 'video', audio: true })
       streamRef.current = stream
       stream.getAudioTracks().forEach(track => { track.enabled = micEnabled })
-      stream.getVideoTracks().forEach(track => { track.enabled = cameraEnabled && mode === 'video' })
+      stream.getVideoTracks().forEach(track => { track.enabled = cameraEnabled && effectiveMode === 'video' })
 
-      const peer = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-      })
+      const peer = new RTCPeerConnection({ iceServers: getIceServers() })
       stream.getTracks().forEach(track => peer.addTrack(track, stream))
 
       peer.ontrack = event => {
-        const incoming = event.streams[0] ?? new MediaStream(event.track ? [event.track] : [])
-        remoteStreamRef.current = incoming
-        setRemoteStream(incoming)
-        setRemoteVideoReady(false)
+        const combined = remoteStreamRef.current ?? new MediaStream()
+        const incomingTracks = event.streams[0]?.getTracks() ?? [event.track]
+        for (const track of incomingTracks) {
+          if (track && !combined.getTracks().some(existing => existing.id === track.id)) {
+            combined.addTrack(track)
+          }
+        }
+        remoteStreamRef.current = combined
+        setRemoteStream(new MediaStream(combined.getTracks()))
+        if (event.track.kind === 'video') setRemoteVideoReady(false)
       }
 
       peer.onconnectionstatechange = () => {
         const state = peer.connectionState
         if (state === 'connected') {
           setCallStatus('Connected')
-          setConnectionStatus('Connected')
+          setConnectionStatus('Partner online')
           setConnectionQuality('Good')
         } else if (state === 'connecting') {
           setCallStatus('Connecting…')
@@ -389,7 +577,7 @@ function App() {
           setCallStatus('Reconnecting…')
           setConnectionQuality('Fair')
         } else if (state === 'failed') {
-          setCallStatus('Connection failed')
+          setCallStatus('Connection failed — check network or firewall')
           setConnectionQuality('Poor')
         } else if (state === 'closed') {
           setCallStatus('Call ended')
@@ -397,31 +585,54 @@ function App() {
       }
 
       peer.oniceconnectionstatechange = () => {
-        if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') setCallStatus('Connected')
+        if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
+          setCallStatus('Connected')
+          setConnectionQuality('Good')
+        }
         if (peer.iceConnectionState === 'disconnected') setCallStatus('Reconnecting…')
-        if (peer.iceConnectionState === 'failed') setCallStatus('Connection failed')
+        if (peer.iceConnectionState === 'failed') {
+          setCallStatus('Connection failed — retrying…')
+          if (typeof peer.restartIce === 'function') peer.restartIce()
+        }
       }
 
       peer.onicecandidate = event => {
         if (event.candidate && signalingRef.current?.readyState === WebSocket.OPEN) {
-          signalingRef.current.send(JSON.stringify({ type: 'ice', to: currentUser.username === 'Admin' ? 'Penguin' : 'Admin', candidate: event.candidate }))
+          signalingRef.current.send(JSON.stringify({
+            type: 'ice',
+            to: partnerName,
+            candidate: event.candidate.toJSON(),
+          }))
         }
       }
 
       peerRef.current = peer
-      const pendingOffer = (window as any).__liquidCommOffer
-      if (pendingOffer) {
-        await peer.setRemoteDescription(new RTCSessionDescription(pendingOffer))
-        for (const candidate of pendingIceRef.current) await peer.addIceCandidate(candidate).catch(() => undefined)
+
+      if (pendingOfferEntry) {
+        pendingOfferRef.current = null
+        await peer.setRemoteDescription(new RTCSessionDescription(pendingOfferEntry.offer))
+        const queuedCandidates = [...pendingIceRef.current]
         pendingIceRef.current = []
+        for (const candidate of queuedCandidates) {
+          try { await peer.addIceCandidate(new RTCIceCandidate(candidate)) } catch { /* ignore stale candidate */ }
+        }
         const answer = await peer.createAnswer()
         await peer.setLocalDescription(answer)
-        signalingRef.current?.send(JSON.stringify({ type: 'answer', to: currentUser.username === 'Admin' ? 'Penguin' : 'Admin', answer }))
-        delete (window as any).__liquidCommOffer
+        signalingRef.current?.send(JSON.stringify({
+          type: 'answer',
+          to: partnerName,
+          answer: { type: answer.type, sdp: answer.sdp },
+        }))
       } else {
+        pendingIceRef.current = []
         const offer = await peer.createOffer()
         await peer.setLocalDescription(offer)
-        signalingRef.current?.send(JSON.stringify({ type: 'offer', to: currentUser.username === 'Admin' ? 'Penguin' : 'Admin', offer, mode }))
+        signalingRef.current?.send(JSON.stringify({
+          type: 'offer',
+          to: partnerName,
+          offer: { type: offer.type, sdp: offer.sdp },
+          mode: effectiveMode,
+        }))
       }
 
       if ('getStats' in peer) {
@@ -449,22 +660,37 @@ function App() {
         ;(window as any).__liquidCommQualityTimer = qualityTimer
       }
     } catch (error) {
+      peerRef.current?.close()
+      peerRef.current = null
+      streamRef.current?.getTracks().forEach(track => track.stop())
+      streamRef.current = null
+      pendingOfferRef.current = null
+      pendingIceRef.current = []
       setCallStatus(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Camera/microphone permission denied' : 'Camera or microphone unavailable')
+      setDeliveryError(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Camera/microphone permission was denied.' : 'Could not start call media.')
       setCallActive(false)
-      setConnectionStatus('Call setup failed')
     }
   }
 
-  const endCall = (notifyPeer = true) => {
-    if (recording) stopRecording()
-    if (notifyPeer && signalingRef.current?.readyState === WebSocket.OPEN && user) {
-      signalingRef.current.send(JSON.stringify({ type: 'call_end', to: user.username === 'Admin' ? 'Penguin' : 'Admin' }))
+  const endCall = (notifyPeer = true, nextStatus = 'Call ended') => {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop()
+      recorderRef.current = null
+      setRecording(false)
+      setRecordingDuration(0)
+    }
+    const activeUser = userRef.current
+    if (notifyPeer && signalingRef.current?.readyState === WebSocket.OPEN && activeUser) {
+      signalingRef.current.send(JSON.stringify({ type: 'call_end', to: partnerOfUser(activeUser.username) }))
     }
     streamRef.current?.getTracks().forEach(track => track.stop())
     peerRef.current?.getSenders().forEach(sender => sender.track?.stop())
     peerRef.current?.close()
     peerRef.current = null
     streamRef.current = null
+    remoteStreamRef.current = null
+    pendingOfferRef.current = null
+    pendingIceRef.current = []
     if (localVideo.current) localVideo.current.srcObject = null
     if (remoteVideo.current) remoteVideo.current.srcObject = null
     setRemoteStream(null)
@@ -472,16 +698,18 @@ function App() {
     setScreenSharing(false)
     setCallActive(false)
     setIncomingCall(false)
-    setCallStatus('Call ended')
+    setCallStatus(nextStatus)
     setConnectionQuality('Waiting')
     setCallSeconds(0)
     if ((window as any).__liquidCommQualityTimer) {
       window.clearInterval((window as any).__liquidCommQualityTimer)
       delete (window as any).__liquidCommQualityTimer
     }
-    pendingIceRef.current = []
-    setConnectionStatus('Local session')
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      setConnectionStatus(partnerOnlineRef.current ? 'Partner online' : 'Partner offline')
+    }
   }
+  endCallRef.current = endCall
 
   const toggleMic = () => {
     streamRef.current?.getAudioTracks().forEach(track => { track.enabled = !micEnabled })
@@ -707,6 +935,7 @@ function App() {
     if (remoteVideo.current && remoteStream) {
       remoteVideo.current.srcObject = remoteStream
       remoteVideo.current.muted = false
+      remoteVideo.current.play().catch(() => undefined)
     }
   }, [remoteStream, callActive])
 
@@ -887,8 +1116,8 @@ function App() {
             <div className="incoming-avatar">{partner[0]}</div>
             <div className="incoming-copy"><strong>{partner}</strong><p>Incoming {callMode} call</p></div>
             <div className="incoming-actions">
-              <button className="decline-call" aria-label="Reject call" title="Reject call" onClick={() => { if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_reject', to: partner === 'Admin' ? 'Admin' : 'Penguin' })); setIncomingCall(false); setCallStatus('Call ended') }}><PhoneOff size={18} /></button>
-              <button className="accept-call" aria-label="Accept call" title="Accept call" onClick={() => { setIncomingCall(false); setCallStatus('Connecting…'); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_accept', to: partner === 'Admin' ? 'Admin' : 'Penguin' })); startCall(callMode) }}><Phone size={18} /></button>
+              <button className="decline-call" aria-label="Reject call" title="Reject call" onClick={() => { if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_reject', to: partner })); pendingOfferRef.current = null; pendingIceRef.current = []; setIncomingCall(false); setCallStatus('Call ended') }}><PhoneOff size={18} /></button>
+              <button className="accept-call" aria-label="Accept call" title="Accept call" onClick={() => { setIncomingCall(false); setCallStatus('Connecting…'); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_accept', to: partner })); startCall(pendingOfferRef.current?.mode ?? callMode) }}><Phone size={18} /></button>
             </div>
           </div>
         )}
