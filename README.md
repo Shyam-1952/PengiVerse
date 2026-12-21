@@ -54,7 +54,7 @@ The Pages build will fail deliberately until the `VITE_SIGNALING_URL` repository
 For local development, set `VITE_SIGNALING_URL` in `.env`:
 
 ```env
-VITE_SIGNALING_URL=ws://10.119.245.246:8080
+VITE_SIGNALING_URL=ws://localhost:8080
 ```
 
 For reliable camera/microphone access, use the HTTPS GitHub Pages URL and the WSS signaling endpoint.
