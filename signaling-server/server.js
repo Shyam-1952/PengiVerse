@@ -1,15 +1,45 @@
+import crypto from 'node:crypto'
 import { WebSocketServer } from 'ws'
 
 const port = Number(process.env.PORT || 8080)
 if (!process.env.ADMIN_PASSWORD || !process.env.PENGUIN_PASSWORD) {
   throw new Error('Set ADMIN_PASSWORD and PENGUIN_PASSWORD in the signaling server environment before starting.')
 }
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const sessionSecret = crypto
+  .createHash('sha256')
+  .update(process.env.SESSION_SECRET || `${process.env.ADMIN_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
+  .digest()
 const wss = new WebSocketServer({ port, host: '0.0.0.0' })
 const accounts = {
   Admin: { password: process.env.ADMIN_PASSWORD, role: 'Administrator' },
   Penguin: { password: process.env.PENGUIN_PASSWORD, role: 'Standard User' },
 }
 const users = new Map()
+
+const createSessionToken = (username, role) => {
+  const payload = Buffer.from(JSON.stringify({ user: username, role, exp: Date.now() + SESSION_TTL_MS })).toString('base64url')
+  const signature = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url')
+  return `${payload}.${signature}`
+}
+
+const verifySessionToken = token => {
+  if (typeof token !== 'string') return null
+  const parts = token.split('.')
+  if (parts.length !== 2) return null
+  const [payload, signature] = parts
+  const expected = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url')
+  const sigBuf = Buffer.from(signature)
+  const expBuf = Buffer.from(expected)
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+    if (!parsed || !accounts[parsed.user] || typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null
+    return { user: parsed.user, role: accounts[parsed.user].role }
+  } catch {
+    return null
+  }
+}
 
 const send = (socket, payload) => {
   if (socket?.readyState === 1) socket.send(JSON.stringify(payload))
@@ -26,20 +56,37 @@ wss.on('connection', socket => {
 
     if (message.type === 'register') {
       const account = accounts[message.user]
-      if (!account || message.password !== account.password) {
-        send(socket, { type: 'auth_error', error: 'Unauthorized user' })
+      const tokenSession = message.token ? verifySessionToken(message.token) : null
+      const validPassword = Boolean(account && message.password && message.password === account.password)
+      const validToken = Boolean(account && tokenSession && tokenSession.user === message.user)
+      if (!validPassword && !validToken) {
+        send(socket, {
+          type: 'auth_error',
+          error: message.token ? 'Session expired. Please sign in again.' : 'Unauthorized user',
+        })
         socket.close(4001, 'Unauthorized')
         return
       }
       if (user && users.get(user) === socket) users.delete(user)
       user = message.user
       users.set(user, socket)
-      send(socket, { type: 'registered', user, role: account.role })
+      const token = createSessionToken(user, account.role)
+      send(socket, { type: 'registered', user, role: account.role, token })
       send(socket, { type: 'presence', user: partnerOf(user), online: users.has(partnerOf(user)) })
       const partnerSocket = users.get(partnerOf(user))
       if (partnerSocket) {
         send(partnerSocket, { type: 'presence', user, online: true })
       }
+      return
+    }
+
+    if (message.type === 'logout') {
+      if (user && users.get(user) === socket) {
+        users.delete(user)
+        send(users.get(partnerOf(user)), { type: 'presence', user, online: false })
+      }
+      user = null
+      socket.close(1000, 'Logged out')
       return
     }
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, CheckCheck, Download, History, LockKeyhole, Maximize2, Mic, MicOff, Moon, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
+import { ArrowUp, CheckCheck, Download, History, LockKeyhole, LogOut, Maximize2, Mic, MicOff, Moon, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
 
 type Role = 'Administrator' | 'Standard User'
 type User = { username: 'Admin' | 'Penguin'; role: Role }
@@ -11,6 +11,35 @@ const ACCOUNTS: Record<'Admin' | 'Penguin', { role: Role }> = {
 }
 
 const DB_NAME = 'liquidcomm-local'
+const SESSION_STORAGE_KEY = 'pengiverse-session'
+
+type SavedSession = { username: 'Admin' | 'Penguin'; role: Role; token: string }
+
+function loadSavedSession(): SavedSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<SavedSession>
+    if ((parsed.username === 'Admin' || parsed.username === 'Penguin') && typeof parsed.token === 'string' && parsed.token) {
+      return { username: parsed.username, role: ACCOUNTS[parsed.username].role, token: parsed.token }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function saveSession(session: SavedSession) {
+  try {
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))
+  } catch { /* storage unavailable */ }
+}
+
+function clearSession() {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY)
+  } catch { /* storage unavailable */ }
+}
 
 function openDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
@@ -119,7 +148,10 @@ function keyFingerprint(jwk: JsonWebKey | undefined): string {
 }
 
 function App() {
-  const [user, setUser] = useState<User | null>(null)
+  const initialSession = useRef<SavedSession | null>(loadSavedSession())
+  const [user, setUser] = useState<User | null>(
+    initialSession.current ? { username: initialSession.current.username, role: initialSession.current.role } : null,
+  )
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [authError, setAuthError] = useState('')
@@ -139,6 +171,7 @@ function App() {
   const [recordingDuration, setRecordingDuration] = useState(0)
   const [callStatus, setCallStatus] = useState('Call ended')
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null)
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null)
   const [remoteVideoReady, setRemoteVideoReady] = useState(false)
   const [screenSharing, setScreenSharing] = useState(false)
   const [callSeconds, setCallSeconds] = useState(0)
@@ -177,6 +210,7 @@ function App() {
   const messagesRef = useRef<HTMLDivElement>(null)
   const [shouldFollowMessages, setShouldFollowMessages] = useState(true)
   const passwordRef = useRef('')
+  const sessionTokenRef = useRef(initialSession.current?.token ?? '')
   const userRef = useRef<User | null>(null)
 
   useEffect(() => {
@@ -309,7 +343,15 @@ function App() {
 
       socket.onopen = async () => {
         setConnectionStatus('Registering…')
-        socket?.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current }))
+        if (passwordRef.current) {
+          socket?.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current }))
+        } else if (sessionTokenRef.current) {
+          socket?.send(JSON.stringify({ type: 'register', user: usernameValue, token: sessionTokenRef.current }))
+        } else {
+          disposed = true
+          clearSession()
+          setUser(null)
+        }
       }
 
       socket.onmessage = async event => {
@@ -319,14 +361,24 @@ function App() {
         if (message.type === 'registered') {
           setConnectionStatus('Connected')
           setDeliveryError('')
+          const resolvedRole: Role = message.role === 'Administrator' || message.role === 'Standard User'
+            ? message.role
+            : ACCOUNTS[usernameValue].role
           if (message.role === 'Administrator' || message.role === 'Standard User') {
             setUser(current => current && current.role !== message.role ? { ...current, role: message.role } : current)
+          }
+          if (typeof message.token === 'string' && message.token) {
+            sessionTokenRef.current = message.token
+            saveSession({ username: usernameValue, role: resolvedRole, token: message.token })
+            passwordRef.current = ''
           }
           setPassword('')
           await sendKeyExchange(socket, true)
         }
         if (message.type === 'auth_error') {
           disposed = true
+          clearSession()
+          sessionTokenRef.current = ''
           passwordRef.current = ''
           keyRef.current = null
           partnerKeyFingerprintRef.current = ''
@@ -465,8 +517,42 @@ function App() {
       return
     }
     passwordRef.current = password
+    sessionTokenRef.current = ''
     setUser({ username: normalized, role: account.role })
     setAuthError('')
+  }
+
+  const handleLogout = () => {
+    if (callActive || peerRef.current) {
+      endCallRef.current(true, 'Call ended')
+    }
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'logout' }))
+    }
+    clearSession()
+    sessionTokenRef.current = ''
+    passwordRef.current = ''
+    keyRef.current = null
+    localKeyRef.current = null
+    partnerKeyFingerprintRef.current = ''
+    partnerOnlineRef.current = false
+    pendingMessagesRef.current = []
+    retriedDecryptIdsRef.current.clear()
+    sessionKeyPairRef.current = null
+    pendingOfferRef.current = null
+    pendingIceRef.current = []
+    signalingRef.current?.close()
+    signalingRef.current = null
+    setMessages([])
+    setDraft('')
+    setShowEmoji(false)
+    setShowDeviceSettings(false)
+    setDeliveryError('')
+    setAuthError('')
+    setUsername('')
+    setPassword('')
+    setConnectionStatus('Local session')
+    setUser(null)
   }
 
   const sendMessage = async () => {
@@ -548,6 +634,7 @@ function App() {
       streamRef.current = stream
       stream.getAudioTracks().forEach(track => { track.enabled = micEnabled })
       stream.getVideoTracks().forEach(track => { track.enabled = cameraEnabled && effectiveMode === 'video' })
+      setLocalStream(stream)
 
       const peer = new RTCPeerConnection({ iceServers: getIceServers() })
       stream.getTracks().forEach(track => peer.addTrack(track, stream))
@@ -664,6 +751,7 @@ function App() {
       peerRef.current = null
       streamRef.current?.getTracks().forEach(track => track.stop())
       streamRef.current = null
+      setLocalStream(null)
       pendingOfferRef.current = null
       pendingIceRef.current = []
       setCallStatus(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Camera/microphone permission denied' : 'Camera or microphone unavailable')
@@ -693,6 +781,7 @@ function App() {
     pendingIceRef.current = []
     if (localVideo.current) localVideo.current.srcObject = null
     if (remoteVideo.current) remoteVideo.current.srcObject = null
+    setLocalStream(null)
     setRemoteStream(null)
     setRemoteVideoReady(false)
     setScreenSharing(false)
@@ -733,6 +822,7 @@ function App() {
         const sender = peer.getSenders().find(item => item.track?.kind === 'video')
         await sender?.replaceTrack(cameraTrack)
         streamRef.current?.addTrack(cameraTrack)
+        setLocalStream(streamRef.current ? new MediaStream(streamRef.current.getTracks()) : camera)
         setCameraEnabled(true)
       } catch { setCallStatus('Could not restore camera') }
       return
@@ -747,9 +837,7 @@ function App() {
         toggleScreenShare().catch(() => undefined)
       }
       setScreenSharing(true)
-      if (localVideo.current) {
-        localVideo.current.srcObject = display
-      }
+      setLocalStream(display)
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'NotAllowedError')) setCallStatus('Screen sharing unavailable')
     }
@@ -925,11 +1013,15 @@ function App() {
   }, [messages, shouldFollowMessages])
 
   useEffect(() => {
-    if (localVideo.current && streamRef.current) {
-      localVideo.current.srcObject = streamRef.current
+    if (!localVideo.current) return
+    if (localStream && (cameraEnabled || screenSharing) && callMode === 'video') {
+      localVideo.current.srcObject = localStream
       localVideo.current.muted = true
+      localVideo.current.play().catch(() => undefined)
+    } else if (!localStream) {
+      localVideo.current.srcObject = null
     }
-  }, [callActive, cameraEnabled, screenSharing])
+  }, [localStream, callActive, cameraEnabled, screenSharing, callMode])
 
   useEffect(() => {
     if (remoteVideo.current && remoteStream) {
@@ -978,6 +1070,7 @@ function App() {
       const oldAudioTracks = streamRef.current.getAudioTracks()
       const newStream = new MediaStream([...oldAudioTracks, replacementTrack])
       streamRef.current = newStream
+      setLocalStream(newStream)
       setSelectedCamera(deviceId)
       setCameraEnabled(true)
     } catch {
@@ -994,7 +1087,10 @@ function App() {
       const sender = peerRef.current.getSenders().find(item => item.track?.kind === 'audio')
       await sender?.replaceTrack(replacementTrack)
       streamRef.current?.getAudioTracks().forEach(track => track.stop())
-      if (streamRef.current) streamRef.current.addTrack(replacementTrack)
+      if (streamRef.current) {
+        streamRef.current.addTrack(replacementTrack)
+        setLocalStream(new MediaStream(streamRef.current.getTracks()))
+      }
       setSelectedMicrophone(deviceId)
     } catch {
       setCallStatus('Could not switch microphone')
@@ -1061,16 +1157,17 @@ function App() {
           </div>
         )}
         <div className="sidebar-footer">
-          <button onClick={exportHistory} title="Export chat"><Upload size={16} /></button>
-          <label title="Import chat"><History size={16} /><input type="file" accept="application/json" onChange={importHistory} /></label>
-          <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme">{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
+          <button onClick={exportHistory} title="Export chat" aria-label="Export chat"><Upload size={16} /></button>
+          <label title="Import chat" aria-label="Import chat"><History size={16} /><input type="file" accept="application/json" onChange={importHistory} /></label>
+          <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme" aria-label="Toggle theme">{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
+          <button onClick={handleLogout} title="Log out" aria-label="Log out"><LogOut size={16} /></button>
         </div>
       </aside>
 
       <section className={`chat-panel${callActive ? ' call-active' : ''}`}>
         <header className="chat-header">
           <div><div className="avatar small-avatar">{partner[0]}</div><div><strong>{partner}</strong><p><span className="online-dot" /> Secure connection</p></div></div>
-          <div className="header-actions"><button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={18} /></button><button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={18} /></button></div>
+          <div className="header-actions"><button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={18} /></button><button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={18} /></button><button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={18} /></button></div>
         </header>
 
         {callActive && (
@@ -1094,7 +1191,7 @@ function App() {
             )}
 
             <div className="local-preview">
-              {cameraEnabled && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className="placeholder-avatar small-placeholder">{user.username[0]}</div><span>Camera off</span></div>}
+              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className="placeholder-avatar small-placeholder">{user.username[0]}</div><span>Camera off</span></div>}
               <div className="local-name">{user.username}</div>
             </div>
 
