@@ -10,6 +10,7 @@ import {
   encryptBlobEnvelope,
   encryptBytes,
   formatBytes,
+  formatDriveFileName,
   importVaultKey,
   inferPreviewKind,
   signalingHttpBase,
@@ -1115,8 +1116,9 @@ function App() {
       try {
         const envelope = await encryptBlobEnvelope(blob, storageKeyRef.current)
         if (cancelledTransfersRef.current.has(id)) return
+        const formattedName = formatDriveFileName(meta.name, sentAt)
         const { promise, abort } = uploadEncryptedMediaWithProgress(
-          `${apiBaseRef.current}/api/media/${encodeURIComponent(id)}`,
+          `${apiBaseRef.current}/api/media/${encodeURIComponent(id)}?name=${encodeURIComponent(formattedName)}`,
           sessionTokenRef.current,
           envelope,
           percent => {

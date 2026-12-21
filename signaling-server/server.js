@@ -147,8 +147,16 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST') {
         try {
           const body = await readRequestBody(req, MAX_MEDIA_UPLOAD_BYTES)
-          const driveFileId = await drive.uploadMediaStream(mediaId, body)
-          sendJson(res, 200, { ok: true, id: mediaId, driveFileId })
+          const rawName = parsedUrl.searchParams.get('name') || 'file'
+          const receiver = partnerOf(session.user)
+          const uploaded = await drive.uploadMediaToUserFolders({
+            id: mediaId,
+            sender: session.user,
+            receiver,
+            fileName: rawName,
+            bodyBuffer: body,
+          })
+          sendJson(res, 200, { ok: true, id: mediaId, ...uploaded })
         } catch (err) {
           sendJson(res, err.statusCode || 502, { error: err.message || 'Failed to upload media to Drive' })
         }
@@ -157,7 +165,7 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === 'GET') {
         try {
-          const data = await drive.downloadMedia(mediaId)
+          const data = await drive.downloadMedia(mediaId, session.user)
           if (!data) {
             sendJson(res, 404, { error: 'Media not found' })
             return

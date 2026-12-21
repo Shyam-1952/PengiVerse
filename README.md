@@ -82,7 +82,20 @@ node get-drive-token.js
    - `GOOGLE_DRIVE_FOLDER_ID` *(optional — automatically creates a `PengiVerse/` folder if omitted)*
    - `STORAGE_ENCRYPTION_KEY` *(optional — set a strong random passphrase so Drive history stays readable even if login passwords change)*
 
-All messages, file metadata, and media bytes are encrypted in the browser with AES-GCM 256-bit before uploading to Google Drive (`drive.file` scope only). If the Drive variables are not set, the app automatically falls back to local-first relay mode.
+All messages and media contents are encrypted in the browser with AES-GCM 256-bit before uploading to Google Drive (`drive.file` scope only). Media files are organized automatically inside Google Drive as:
+
+```text
+PengiVerse/
+  messages.json
+  Admin/
+    Sent/<original-name>_<dd-mm-yyyy>_<hh-mm-ss>.<ext>
+    Received/<original-name>_<dd-mm-yyyy>_<hh-mm-ss>.<ext>
+  Penguin/
+    Sent/<original-name>_<dd-mm-yyyy>_<hh-mm-ss>.<ext>
+    Received/<original-name>_<dd-mm-yyyy>_<hh-mm-ss>.<ext>
+```
+
+If the Drive variables are not set, the app automatically falls back to local-first relay mode.
 
 ## Security
 

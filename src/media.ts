@@ -286,6 +286,32 @@ export async function decryptBlobEnvelope(envelope: Uint8Array, key: CryptoKey, 
   return new Blob([plaintext], { type: mimeType || 'application/octet-stream' })
 }
 
+export function formatDriveFileName(originalName: string, timestamp = Date.now()): string {
+  const safeRaw = (originalName || 'file')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-')
+    .trim()
+  const baseName = safeRaw || 'file'
+  const lower = baseName.toLowerCase()
+  let stem = baseName
+  let ext = ''
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tar.bz2') || lower.endsWith('.tar.xz')) {
+    const extLen = lower.endsWith('.tar.bz2') ? 8 : 7
+    stem = baseName.slice(0, -extLen)
+    ext = baseName.slice(-extLen)
+  } else {
+    const lastDot = baseName.lastIndexOf('.')
+    if (lastDot > 0) {
+      stem = baseName.slice(0, lastDot)
+      ext = baseName.slice(lastDot)
+    }
+  }
+  const cleanStem = (stem.trim() || 'file').slice(0, 120)
+  const d = new Date(timestamp)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`
+  return `${cleanStem}_${stamp}${ext}`
+}
+
 export function uploadEncryptedMediaWithProgress(
   url: string,
   token: string,

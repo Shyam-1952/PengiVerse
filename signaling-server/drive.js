@@ -19,7 +19,10 @@ export class DriveStorage {
     this.accessToken = ''
     this.accessTokenExpiresAt = 0
     this.appFolderId = this.configuredFolderId || ''
+    this.appFolderPromise = null
     this.mediaFolderId = ''
+    this.userFolderCache = new Map()
+    this.folderPromises = new Map()
     this.messagesFileId = ''
     this.writeQueue = Promise.resolve()
     this.mediaFileIdCache = new Map()
@@ -98,9 +101,14 @@ export class DriveStorage {
 
   async ensureAppFolder() {
     if (this.appFolderId) return this.appFolderId
-    const existing = await this.findFile(APP_FOLDER_NAME, '', 'application/vnd.google-apps.folder')
-    this.appFolderId = existing || await this.createFolder(APP_FOLDER_NAME, '')
-    return this.appFolderId
+    if (!this.appFolderPromise) {
+      this.appFolderPromise = (async () => {
+        const existing = await this.findFile(APP_FOLDER_NAME, '', 'application/vnd.google-apps.folder')
+        this.appFolderId = existing || await this.createFolder(APP_FOLDER_NAME, '')
+        return this.appFolderId
+      })().finally(() => { this.appFolderPromise = null })
+    }
+    return this.appFolderPromise
   }
 
   async ensureMediaFolder() {
@@ -129,11 +137,78 @@ export class DriveStorage {
     return fileId
   }
 
-  async uploadMultipart({ name, mimeType, parentId, body }) {
+  async ensureUserBoxFolder(user, box) {
+    const safeUser = user === 'Admin' ? 'Admin' : 'Penguin'
+    const safeBox = box === 'Sent' ? 'Sent' : 'Received'
+    const cacheKey = `${safeUser}/${safeBox}`
+    if (this.userFolderCache.has(cacheKey)) return this.userFolderCache.get(cacheKey)
+    if (this.folderPromises.has(cacheKey)) return this.folderPromises.get(cacheKey)
+
+    const promise = (async () => {
+      const appFolder = await this.ensureAppFolder()
+      let userFolderId = this.userFolderCache.get(safeUser)
+      if (!userFolderId) {
+        if (!this.folderPromises.has(safeUser)) {
+          const userPromise = (async () => {
+            const existingUser = await this.findFile(safeUser, appFolder, 'application/vnd.google-apps.folder')
+            const created = existingUser || await this.createFolder(safeUser, appFolder)
+            this.userFolderCache.set(safeUser, created)
+            return created
+          })().finally(() => { this.folderPromises.delete(safeUser) })
+          this.folderPromises.set(safeUser, userPromise)
+        }
+        userFolderId = await this.folderPromises.get(safeUser)
+      }
+
+      const existingBox = await this.findFile(safeBox, userFolderId, 'application/vnd.google-apps.folder')
+      const boxFolderId = existingBox || await this.createFolder(safeBox, userFolderId)
+      this.userFolderCache.set(cacheKey, boxFolderId)
+      return boxFolderId
+    })().finally(() => { this.folderPromises.delete(cacheKey) })
+
+    this.folderPromises.set(cacheKey, promise)
+    return promise
+  }
+
+  async copyFile(fileId, name, parentId, appProperties = {}) {
+    const res = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(fileId)}/copy?fields=id`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        parents: [parentId],
+        appProperties,
+      }),
+    })
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '')
+      throw new Error(`Drive copy failed (${res.status}): ${errText.slice(0, 200)}`)
+    }
+    const data = await res.json()
+    return data.id
+  }
+
+  async findMediaByPengiverseId(safeId, preferredUser) {
+    const esc = value => String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    const q = encodeURIComponent(`appProperties has { key='pengiverseId' and value='${esc(safeId)}' } and trashed = false`)
+    const res = await this.driveFetch(`${this.apiBase}/files?q=${q}&fields=files(id,name,appProperties)&pageSize=10`)
+    if (!res.ok) throw new Error(`Drive media lookup failed (${res.status})`)
+    const data = await res.json()
+    const files = data.files || []
+    if (!files.length) return ''
+    if (preferredUser) {
+      const owned = files.find(f => f.appProperties?.owner === preferredUser)
+      if (owned?.id) return owned.id
+    }
+    return files[0].id || ''
+  }
+
+  async uploadMultipart({ name, mimeType, parentId, appProperties, body }) {
     const boundary = `pengiverse-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
     const metadata = JSON.stringify({
       name,
       ...(parentId ? { parents: [parentId] } : {}),
+      ...(appProperties ? { appProperties } : {}),
     })
     const prefix = Buffer.from(
       `--${boundary}\r\n` +
@@ -214,34 +289,52 @@ export class DriveStorage {
     return job
   }
 
-  async uploadMediaStream(id, bodyBuffer) {
+  async uploadMediaToUserFolders({ id, sender, receiver, fileName, bodyBuffer }) {
     if (!this.isEnabled()) throw new Error('Google Drive storage is not configured')
     const safeId = sanitizeMediaId(id)
-    const folderId = await this.ensureMediaFolder()
-    const fileName = `${safeId}.enc`
-    const existingId = this.mediaFileIdCache.get(safeId) || await this.findFile(fileName, folderId, '')
-    if (existingId) {
-      await this.updateFileContent(existingId, bodyBuffer, 'application/octet-stream')
-      this.mediaFileIdCache.set(safeId, existingId)
-      return existingId
-    }
-    const createdId = await this.uploadMultipart({
-      name: fileName,
+    const safeSender = sender === 'Admin' ? 'Admin' : 'Penguin'
+    const safeReceiver = receiver === 'Admin' ? 'Admin' : 'Penguin'
+    const formattedName = formatDriveFileName(fileName)
+
+    const [sentFolderId, receivedFolderId] = await Promise.all([
+      this.ensureUserBoxFolder(safeSender, 'Sent'),
+      this.ensureUserBoxFolder(safeReceiver, 'Received'),
+    ])
+
+    const sentFileId = await this.uploadMultipart({
+      name: formattedName,
       mimeType: 'application/octet-stream',
-      parentId: folderId,
+      parentId: sentFolderId,
+      appProperties: { pengiverseId: safeId, owner: safeSender, box: 'Sent' },
       body: bodyBuffer,
     })
-    this.mediaFileIdCache.set(safeId, createdId)
-    return createdId
+
+    const receivedFileId = await this.copyFile(sentFileId, formattedName, receivedFolderId, {
+      pengiverseId: safeId,
+      owner: safeReceiver,
+      box: 'Received',
+    })
+
+    this.mediaFileIdCache.set(safeId, sentFileId)
+    return {
+      sentFileId,
+      receivedFileId,
+      storedName: formattedName,
+      sentPath: `${APP_FOLDER_NAME}/${safeSender}/Sent/${formattedName}`,
+      receivedPath: `${APP_FOLDER_NAME}/${safeReceiver}/Received/${formattedName}`,
+    }
   }
 
-  async downloadMedia(id) {
+  async downloadMedia(id, preferredUser) {
     if (!this.isEnabled()) return null
     const safeId = sanitizeMediaId(id)
     let fileId = this.mediaFileIdCache.get(safeId) || ''
     if (!fileId) {
-      const folderId = await this.ensureMediaFolder()
-      fileId = await this.findFile(`${safeId}.enc`, folderId, '')
+      fileId = await this.findMediaByPengiverseId(safeId, preferredUser)
+      if (!fileId) {
+        const folderId = await this.ensureMediaFolder()
+        fileId = await this.findFile(`${safeId}.enc`, folderId, '')
+      }
       if (fileId) this.mediaFileIdCache.set(safeId, fileId)
     }
     if (!fileId) return null
@@ -253,6 +346,36 @@ export class DriveStorage {
     if (!res.ok) throw new Error(`Drive media download failed (${res.status})`)
     return Buffer.from(await res.arrayBuffer())
   }
+}
+
+export function formatDriveFileName(originalName, timestamp = Date.now()) {
+  const safeRaw = String(originalName || 'file')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-')
+    .trim()
+  const baseName = safeRaw || 'file'
+  const lower = baseName.toLowerCase()
+  let stem = baseName
+  let ext = ''
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tar.bz2') || lower.endsWith('.tar.xz')) {
+    const extLen = lower.endsWith('.tar.bz2') ? 8 : 7
+    stem = baseName.slice(0, -extLen)
+    ext = baseName.slice(-extLen)
+  } else {
+    const lastDot = baseName.lastIndexOf('.')
+    if (lastDot > 0) {
+      stem = baseName.slice(0, lastDot)
+      ext = baseName.slice(lastDot)
+    }
+  }
+  const cleanStem = (stem.trim() || 'file').slice(0, 120)
+  // If already ends with _dd-mm-yyyy_hh-mm-ss, keep it as-is
+  if (/_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}-\d{2}$/.test(cleanStem)) {
+    return `${cleanStem}${ext}`
+  }
+  const d = new Date(timestamp)
+  const pad = n => String(n).padStart(2, '0')
+  const stamp = `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`
+  return `${cleanStem}_${stamp}${ext}`
 }
 
 export function sanitizeMediaId(id) {
