@@ -36,20 +36,28 @@ Set these passwords as environment variables in the signaling server host for de
 
 The server listens on `0.0.0.0:8080`.
 
-## LAN / mobile testing
+## Deploy frontend to GitHub Pages
 
-For remote browser access, use the current LAN host:
+The frontend is published at `https://shyam-1952.github.io/PengiVerse/` by the GitHub Actions workflow. The signaling server must be hosted separately because GitHub Pages cannot run a Node.js/WebSocket server.
 
-- Frontend: `http://10.119.245.246:5173`
-- Signaling: `ws://10.119.245.246:8080`
+`VITE_SIGNALING_URL` is a public build-time endpoint, not a secret. The Pages workflow reads it from the GitHub Actions repository variable named `VITE_SIGNALING_URL` and requires an HTTPS-secured `wss://` URL. Never put passwords in `VITE_` variables.
 
-Set `VITE_SIGNALING_URL` in `.env` if needed:
+## Deploy the signaling server to Render
+
+1. Sign in to Render and create a new Blueprint from this GitHub repository. Render detects `render.yaml` and creates the WebSocket service.
+2. In the new service's Environment settings, set `ADMIN_PASSWORD` and `PENGUIN_PASSWORD` to strong, unique passwords. These are marked `sync: false` in the Blueprint so they are not stored in Git. Do not send them in chat or commit them.
+3. After the service is live, copy its public hostname from Render. Use `wss://` plus that hostname (for example, `wss://pengiverse-signaling.onrender.com`) as the GitHub repository variable `VITE_SIGNALING_URL` under **Settings → Secrets and variables → Actions → Variables**.
+4. In the GitHub repository, open **Settings → Pages**, choose **GitHub Actions** as the build and deployment source, then run the **Deploy to GitHub Pages** workflow from the Actions tab (or push a commit to `main`).
+
+The Pages build will fail deliberately until the `VITE_SIGNALING_URL` repository variable is set to a valid `wss://` endpoint. Render's free service may sleep when idle, so the first connection after inactivity can take a little time.
+
+For local development, set `VITE_SIGNALING_URL` in `.env`:
 
 ```env
 VITE_SIGNALING_URL=ws://10.119.245.246:8080
 ```
 
-Without HTTPS, mobile browser support for camera and microphone access is not guaranteed. For reliable mobile testing, serve the frontend and signaling service over HTTPS/WSS.
+For reliable camera/microphone access, use the HTTPS GitHub Pages URL and the WSS signaling endpoint.
 
 ## Security
 

@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: pengiverse-signaling
+    runtime: node
+    rootDir: signaling-server
+    buildCommand: npm install
+    startCommand: npm start
+    plan: free
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: PENGUIN_PASSWORD
+        sync: false
