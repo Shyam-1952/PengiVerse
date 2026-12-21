@@ -141,6 +141,7 @@ function App() {
   const messagesRef = useRef<HTMLDivElement>(null)
   const [shouldFollowMessages, setShouldFollowMessages] = useState(true)
   const sessionKeyReadyRef = useRef(false)
+  const passwordRef = useRef('')
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -153,7 +154,8 @@ function App() {
   }, [user])
 
   useEffect(() => {
-    if (!user) return
+    const usernameValue = user?.username
+    if (!usernameValue) return
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let disposed = false
@@ -165,7 +167,7 @@ function App() {
 
       socket.onopen = async () => {
         setConnectionStatus('Registering…')
-        socket?.send(JSON.stringify({ type: 'register', user: user.username, password }))
+        socket?.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current }))
       }
 
       socket.onmessage = async event => {
@@ -176,7 +178,7 @@ function App() {
           setConnectionStatus('Connected')
           setDeliveryError('')
           if (message.role === 'Administrator' || message.role === 'Standard User') {
-            setUser(current => current ? { ...current, role: message.role } : current)
+            setUser(current => current && current.role !== message.role ? { ...current, role: message.role } : current)
           }
           setPassword('')
           if (!sessionKeyPairRef.current) {
@@ -188,9 +190,12 @@ function App() {
             }
           }
           const publicJwk = await exportPublicKey(sessionKeyPairRef.current)
-          socket?.send(JSON.stringify({ type: 'key_exchange', to: user.username === 'Admin' ? 'Penguin' : 'Admin', publicKey: publicJwk }))
+          socket?.send(JSON.stringify({ type: 'key_exchange', to: usernameValue === 'Admin' ? 'Penguin' : 'Admin', publicKey: publicJwk }))
         }
         if (message.type === 'auth_error') {
+          disposed = true
+          passwordRef.current = ''
+          sessionKeyReadyRef.current = false
           setConnectionStatus('Authentication rejected')
           setAuthError(message.error || 'Invalid username or password.')
           setPassword('')
@@ -276,8 +281,9 @@ function App() {
       disposed = true
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
       socket?.close()
+      if (signalingRef.current === socket) signalingRef.current = null
     }
-  }, [user])
+  }, [user?.username])
 
   const handleLogin = (event: React.FormEvent) => {
     event.preventDefault()
@@ -291,6 +297,7 @@ function App() {
       setAuthError('Invalid username or password.')
       return
     }
+    passwordRef.current = password
     setUser({ username: normalized, role: account.role })
     setAuthError('')
   }
