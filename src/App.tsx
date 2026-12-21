@@ -348,16 +348,19 @@ function App() {
     }
 
     const connect = async () => {
+      if (disposed) return
       const url = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
-      socket = new WebSocket(url)
-      signalingRef.current = socket
+      const currentSocket = new WebSocket(url)
+      socket = currentSocket
+      signalingRef.current = currentSocket
 
-      socket.onopen = async () => {
+      currentSocket.onopen = async () => {
+        if (disposed || signalingRef.current !== currentSocket) return
         setConnectionStatus('Registering…')
         if (passwordRef.current) {
-          socket?.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current }))
+          currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current }))
         } else if (sessionTokenRef.current) {
-          socket?.send(JSON.stringify({ type: 'register', user: usernameValue, token: sessionTokenRef.current }))
+          currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, token: sessionTokenRef.current }))
         } else {
           disposed = true
           clearSession()
@@ -367,7 +370,8 @@ function App() {
         }
       }
 
-      socket.onmessage = async event => {
+      currentSocket.onmessage = async event => {
+        if (disposed || signalingRef.current !== currentSocket) return
         let message
         try { message = JSON.parse(event.data) } catch { return }
 
@@ -507,20 +511,24 @@ function App() {
         }
       }
 
-      socket.onclose = () => {
-        if (disposed) return
+      currentSocket.onclose = () => {
+        if (disposed || signalingRef.current !== currentSocket) return
         setConnectionStatus('Reconnecting…')
         reconnectTimer = window.setTimeout(connect, 1500)
       }
-      socket.onerror = () => socket?.close()
+      currentSocket.onerror = () => {
+        if (disposed || signalingRef.current !== currentSocket) return
+        currentSocket.close()
+      }
     }
 
     connect()
     return () => {
       disposed = true
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
-      socket?.close()
-      if (signalingRef.current === socket) signalingRef.current = null
+      const activeSocket = socket
+      if (signalingRef.current === activeSocket) signalingRef.current = null
+      activeSocket?.close()
     }
   }, [activeUsername])
 
@@ -549,8 +557,10 @@ function App() {
     if (callActive || peerRef.current) {
       endCallRef.current(true, 'Call ended')
     }
-    if (signalingRef.current?.readyState === WebSocket.OPEN) {
-      signalingRef.current.send(JSON.stringify({ type: 'logout' }))
+    const oldSocket = signalingRef.current
+    signalingRef.current = null
+    if (oldSocket?.readyState === WebSocket.OPEN) {
+      oldSocket.send(JSON.stringify({ type: 'logout' }))
     }
     clearSession()
     sessionTokenRef.current = ''
@@ -564,8 +574,7 @@ function App() {
     sessionKeyPairRef.current = null
     pendingOfferRef.current = null
     pendingIceRef.current = []
-    signalingRef.current?.close()
-    signalingRef.current = null
+    oldSocket?.close()
     setMessages([])
     setDraft('')
     setShowEmoji(false)
@@ -1144,8 +1153,8 @@ function App() {
         <section className="login-card">
           <div className="login-heading"><p>WELCOME BACK</p><h2>Sign in</h2></div>
           <form onSubmit={handleLogin}>
-            <label>Username<input value={username} onChange={e => setUsername(e.target.value)} placeholder="Enter username" autoComplete="username" /></label>
-            <label>Password<input value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter password" type="password" autoComplete="current-password" /></label>
+            <label>Username<input value={username} onChange={e => { setUsername(e.target.value); if (authError) setAuthError('') }} placeholder="Enter username" autoComplete="username" /></label>
+            <label>Password<input value={password} onChange={e => { setPassword(e.target.value); if (authError) setAuthError('') }} placeholder="Enter password" type="password" autoComplete="current-password" /></label>
             {authError && <p className="auth-error">{authError}</p>}
             <button className="primary-button" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : <>Continue <ArrowUp size={18} /></>}</button>
           </form>
