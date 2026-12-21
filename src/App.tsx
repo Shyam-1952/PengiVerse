@@ -1,9 +1,36 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, CheckCheck, Download, History, LockKeyhole, LogOut, Maximize2, Mic, MicOff, Moon, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
+import { ArrowUp, CheckCheck, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, LockKeyhole, LogOut, Maximize2, Mic, MicOff, Moon, Paperclip, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
+import {
+  FILE_CHUNK_SIZE,
+  MEDIA_DB_MAX_BYTES,
+  buildZipFromFiles,
+  collectDroppedEntries,
+  decryptBytes,
+  encryptBytes,
+  formatBytes,
+  inferPreviewKind,
+  type FileMeta,
+} from './media'
 
 type Role = 'Administrator' | 'Standard User'
 type User = { username: 'Admin' | 'Penguin'; role: Role }
-type Message = { id: string; sender: 'Admin' | 'Penguin'; senderId?: 'Admin' | 'Penguin'; text: string; time: string; sentAt?: number; encrypted: boolean; cipher?: string; iv?: string; localCipher?: string; localIv?: string; status?: 'sending' | 'delivered' | 'failed' }
+type Message = {
+  id: string
+  sender: 'Admin' | 'Penguin'
+  senderId?: 'Admin' | 'Penguin'
+  text: string
+  time: string
+  sentAt?: number
+  encrypted: boolean
+  cipher?: string
+  iv?: string
+  localCipher?: string
+  localIv?: string
+  status?: 'sending' | 'delivered' | 'failed'
+  fileMeta?: FileMeta
+  transferProgress?: number
+  transferDirection?: 'sending' | 'receiving'
+}
 
 const ACCOUNTS: Record<'Admin' | 'Penguin', { role: Role }> = {
   Admin: { role: 'Administrator' },
@@ -43,15 +70,51 @@ function clearSession() {
 
 function openDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1)
+    const request = indexedDB.open(DB_NAME, 2)
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains('messages')) {
         request.result.createObjectStore('messages', { keyPath: 'id' })
+      }
+      if (!request.result.objectStoreNames.contains('media')) {
+        request.result.createObjectStore('media', { keyPath: 'id' })
       }
     }
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
   })
+}
+
+async function saveMediaBlob(id: string, blob: Blob) {
+  if (blob.size > MEDIA_DB_MAX_BYTES) return
+  try {
+    const db = await openDatabase()
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('media', 'readwrite')
+      tx.objectStore('media').put({ id, blob })
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch { /* quota or storage unavailable */ }
+}
+
+async function loadAllMediaBlobs(): Promise<Record<string, Blob>> {
+  try {
+    const db = await openDatabase()
+    return await new Promise<Record<string, Blob>>((resolve, reject) => {
+      const tx = db.transaction('media', 'readonly')
+      const req = tx.objectStore('media').getAll()
+      req.onsuccess = () => {
+        const out: Record<string, Blob> = {}
+        for (const item of req.result as { id: string; blob: Blob }[]) {
+          if (item?.id && item?.blob) out[item.id] = item.blob
+        }
+        resolve(out)
+      }
+      req.onerror = () => reject(req.error)
+    })
+  } catch {
+    return {}
+  }
 }
 
 async function saveMessage(message: Message) {
@@ -168,6 +231,22 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
   const [showEmoji, setShowEmoji] = useState(false)
+  const [showMediaMenu, setShowMediaMenu] = useState(false)
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+  const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({})
+  const mediaUrlsRef = useRef<Record<string, string>>({})
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+  const cancelledTransfersRef = useRef<Set<string>>(new Set())
+  const incomingFilesRef = useRef<Map<string, {
+    meta: FileMeta
+    sender: 'Admin' | 'Penguin'
+    time: string
+    sentAt: number
+    chunks: (Uint8Array | null)[]
+    receivedCount: number
+  }>>(new Map())
+  const dragDepthRef = useRef(0)
   const [callActive, setCallActive] = useState(false)
   const [incomingCall, setIncomingCall] = useState(false)
   const [callMode, setCallMode] = useState<'video' | 'audio'>('video')
@@ -249,6 +328,14 @@ function App() {
           }
           return item
         }))
+        const savedBlobs = await loadAllMediaBlobs()
+        if (cancelled) return
+        const nextUrls: Record<string, string> = { ...mediaUrlsRef.current }
+        for (const [id, blob] of Object.entries(savedBlobs)) {
+          if (!nextUrls[id]) nextUrls[id] = URL.createObjectURL(blob)
+        }
+        mediaUrlsRef.current = nextUrls
+        setMediaUrls(nextUrls)
         if (!cancelled) setMessages(readable)
       })
       .catch(console.error)
@@ -428,7 +515,117 @@ function App() {
         }
         if (message.type === 'delivery_error') {
           setDeliveryError(message.error)
-          setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'failed' } : item))
+          cancelledTransfersRef.current.add(message.id)
+          setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'failed', transferDirection: undefined } : item))
+        }
+        if (message.type === 'file_ack') {
+          setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'delivered', transferProgress: 100, transferDirection: undefined } : item))
+        }
+        if (message.type === 'file_cancel') {
+          cancelledTransfersRef.current.add(message.id)
+          incomingFilesRef.current.delete(message.id)
+          setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'failed', transferDirection: undefined, text: item.fileMeta ? `${item.fileMeta.name} (cancelled)` : 'Transfer cancelled' } : item))
+        }
+        if (message.type === 'file_start' && message.meta?.cipher && message.meta?.iv) {
+          if (!keyRef.current) {
+            setDeliveryError('Session encryption key is not ready to receive media.')
+            await sendKeyExchange(currentSocket, true)
+            return
+          }
+          try {
+            const metaBytes = await decryptBytes(message.meta.cipher, message.meta.iv, keyRef.current)
+            const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as FileMeta
+            const totalChunks = Math.max(0, Number(meta.totalChunks || 0))
+            const entry = {
+              meta: {
+                name: meta.name || 'file',
+                mimeType: meta.mimeType || 'application/octet-stream',
+                size: Number(meta.size || 0),
+                isFolder: Boolean(meta.isFolder),
+                fileCount: meta.fileCount,
+                totalChunks,
+              },
+              sender: message.from as 'Admin' | 'Penguin',
+              time: message.time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              sentAt: message.sentAt ?? Date.now(),
+              chunks: new Array<Uint8Array | null>(totalChunks).fill(null),
+              receivedCount: 0,
+            }
+            incomingFilesRef.current.set(message.id, entry)
+            const placeholder: Message = {
+              id: message.id,
+              sender: entry.sender,
+              senderId: entry.sender,
+              text: entry.meta.name,
+              time: entry.time,
+              sentAt: entry.sentAt,
+              encrypted: true,
+              status: 'sending',
+              fileMeta: entry.meta,
+              transferProgress: totalChunks === 0 ? 100 : 0,
+              transferDirection: 'receiving',
+            }
+            setMessages(current => current.some(item => item.id === message.id) ? current : [...current, placeholder])
+          } catch {
+            setDeliveryError('Could not decrypt incoming file metadata.')
+          }
+          return
+        }
+        if (message.type === 'file_chunk' && message.payload?.cipher && message.payload?.iv) {
+          const entry = incomingFilesRef.current.get(message.id)
+          if (!entry || !keyRef.current) return
+          try {
+            const chunkBytes = await decryptBytes(message.payload.cipher, message.payload.iv, keyRef.current)
+            const idx = Number(message.index)
+            if (idx >= 0 && idx < entry.chunks.length) {
+              if (entry.chunks[idx] === null) entry.receivedCount += 1
+              entry.chunks[idx] = chunkBytes
+            }
+            const progress = entry.meta.totalChunks > 0
+              ? Math.min(99, Math.round((entry.receivedCount / entry.meta.totalChunks) * 100))
+              : 100
+            setMessages(current => current.map(item => item.id === message.id ? { ...item, transferProgress: progress } : item))
+          } catch {
+            incomingFilesRef.current.delete(message.id)
+            setDeliveryError('Could not decrypt an incoming file chunk.')
+            setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'failed', transferDirection: undefined } : item))
+          }
+          return
+        }
+        if (message.type === 'file_end') {
+          const entry = incomingFilesRef.current.get(message.id)
+          if (!entry) return
+          incomingFilesRef.current.delete(message.id)
+          const missing = entry.chunks.some(c => c === null)
+          if (missing) {
+            setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'failed', transferDirection: undefined } : item))
+            return
+          }
+          const parts: BlobPart[] = entry.chunks.map(chunk => {
+            const copy = new Uint8Array((chunk as Uint8Array).byteLength)
+            copy.set(chunk as Uint8Array)
+            return copy
+          })
+          const blob = new Blob(parts, { type: entry.meta.mimeType || 'application/octet-stream' })
+          const url = URL.createObjectURL(blob)
+          mediaUrlsRef.current = { ...mediaUrlsRef.current, [message.id]: url }
+          setMediaUrls(current => ({ ...current, [message.id]: url }))
+          await saveMediaBlob(message.id, blob)
+          const completed: Message = {
+            id: message.id,
+            sender: entry.sender,
+            senderId: entry.sender,
+            text: entry.meta.name,
+            time: entry.time,
+            sentAt: entry.sentAt,
+            encrypted: true,
+            status: 'delivered',
+            fileMeta: entry.meta,
+          }
+          setMessages(current => current.map(item => item.id === message.id ? completed : item))
+          await saveMessage(completed)
+          currentSocket.send(JSON.stringify({ type: 'file_ack', id: message.id, to: partnerName }))
+          return
         }
         if (message.type === 'error') setDeliveryError(message.error)
 
@@ -578,6 +775,13 @@ function App() {
     setMessages([])
     setDraft('')
     setShowEmoji(false)
+    setShowMediaMenu(false)
+    setIsDraggingFiles(false)
+    incomingFilesRef.current.clear()
+    cancelledTransfersRef.current.clear()
+    Object.values(mediaUrlsRef.current).forEach(url => URL.revokeObjectURL(url))
+    mediaUrlsRef.current = {}
+    setMediaUrls({})
     setShowDeviceSettings(false)
     setDeliveryError('')
     setAuthError('')
@@ -624,8 +828,202 @@ function App() {
     }
   }
 
+  const cancelTransfer = (id: string) => {
+    cancelledTransfersRef.current.add(id)
+    incomingFilesRef.current.delete(id)
+    if (user && signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'file_cancel', id, to: partnerOfUser(user.username) }))
+    }
+    setMessages(current => current.map(item => item.id === id ? { ...item, status: 'failed', transferDirection: undefined, text: item.fileMeta ? `${item.fileMeta.name} (cancelled)` : 'Transfer cancelled' } : item))
+  }
+
+  const sendBlobTransfer = async (
+    blob: Blob,
+    options: { name: string; mimeType?: string; isFolder?: boolean; fileCount?: number },
+  ) => {
+    if (!user) return
+    setDeliveryError('')
+    const key = keyRef.current
+    const ws = signalingRef.current
+    if (!key) {
+      setDeliveryError('Waiting for secure session key. Make sure both users are online.')
+      return
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setDeliveryError('Signaling server is disconnected.')
+      return
+    }
+
+    const id = crypto.randomUUID()
+    const sentAt = Date.now()
+    const time = new Date(sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const partnerName = partnerOfUser(user.username)
+    const mimeType = options.mimeType || blob.type || 'application/octet-stream'
+    const totalChunks = blob.size > 0 ? Math.ceil(blob.size / FILE_CHUNK_SIZE) : 0
+    const meta: FileMeta = {
+      name: options.name,
+      mimeType,
+      size: blob.size,
+      isFolder: options.isFolder,
+      fileCount: options.fileCount,
+      totalChunks,
+    }
+
+    const localUrl = URL.createObjectURL(blob)
+    mediaUrlsRef.current = { ...mediaUrlsRef.current, [id]: localUrl }
+    setMediaUrls(current => ({ ...current, [id]: localUrl }))
+
+    const msg: Message = {
+      id,
+      sender: user.username,
+      senderId: user.username,
+      text: meta.name,
+      time,
+      sentAt,
+      encrypted: true,
+      status: 'sending',
+      fileMeta: meta,
+      transferProgress: totalChunks === 0 ? 100 : 0,
+      transferDirection: 'sending',
+    }
+    setMessages(current => [...current, msg])
+
+    try {
+      const metaEncrypted = await encryptBytes(new TextEncoder().encode(JSON.stringify(meta)), key)
+      ws.send(JSON.stringify({ type: 'file_start', id, to: partnerName, time, sentAt, meta: metaEncrypted }))
+
+      for (let index = 0; index < totalChunks; index += 1) {
+        if (cancelledTransfersRef.current.has(id)) return
+        if (ws.readyState !== WebSocket.OPEN) throw new Error('Connection lost during transfer.')
+        while (ws.bufferedAmount > 512 * 1024 && ws.readyState === WebSocket.OPEN) {
+          if (cancelledTransfersRef.current.has(id)) return
+          await new Promise(resolve => window.setTimeout(resolve, 40))
+        }
+        const start = index * FILE_CHUNK_SIZE
+        const end = Math.min(blob.size, start + FILE_CHUNK_SIZE)
+        const buffer = await blob.slice(start, end).arrayBuffer()
+        const payload = await encryptBytes(new Uint8Array(buffer), key)
+        if (cancelledTransfersRef.current.has(id)) return
+        ws.send(JSON.stringify({ type: 'file_chunk', id, to: partnerName, index, total: totalChunks, payload }))
+        const progress = Math.min(99, Math.round(((index + 1) / totalChunks) * 100))
+        setMessages(current => current.map(item => item.id === id ? { ...item, transferProgress: progress } : item))
+        if (index % 4 === 3) {
+          await new Promise(resolve => window.setTimeout(resolve, 0))
+        }
+      }
+
+      if (cancelledTransfersRef.current.has(id)) return
+      ws.send(JSON.stringify({ type: 'file_end', id, to: partnerName }))
+      await saveMediaBlob(id, blob)
+      const persisted: Message = {
+        id,
+        sender: user.username,
+        senderId: user.username,
+        text: meta.name,
+        time,
+        sentAt,
+        encrypted: true,
+        status: 'delivered',
+        fileMeta: meta,
+      }
+      await saveMessage(persisted)
+      setMessages(current => current.map(item => item.id === id ? { ...item, transferProgress: 100, transferDirection: undefined, status: item.status === 'failed' ? 'failed' : 'delivered' } : item))
+    } catch (error) {
+      if (!cancelledTransfersRef.current.has(id)) {
+        setDeliveryError(error instanceof Error ? error.message : 'Media transfer failed.')
+        setMessages(current => current.map(item => item.id === id ? { ...item, status: 'failed', transferDirection: undefined } : item))
+      }
+    } finally {
+      cancelledTransfersRef.current.delete(id)
+    }
+  }
+
+  const sendFiles = async (fileList: File[]) => {
+    for (const file of fileList) {
+      await sendBlobTransfer(file, {
+        name: file.name,
+        mimeType: file.type || 'application/octet-stream',
+      })
+    }
+  }
+
+  const sendFolder = async (fileList: File[], fallbackName = 'folder') => {
+    if (!fileList.length) return
+    setDeliveryError('')
+    try {
+      const firstPath = (fileList[0] as File & { webkitRelativePath?: string }).webkitRelativePath || ''
+      const rootFolder = firstPath.split('/')[0] || fallbackName
+      const entries = await Promise.all(fileList.map(async file => ({
+        path: (file as File & { webkitRelativePath?: string }).webkitRelativePath || `${rootFolder}/${file.name}`,
+        data: new Uint8Array(await file.arrayBuffer()),
+        lastModified: file.lastModified,
+      })))
+      const zipBytes = buildZipFromFiles(entries)
+      const zipCopy = new Uint8Array(zipBytes.byteLength)
+      zipCopy.set(zipBytes)
+      const zipBlob = new Blob([zipCopy], { type: 'application/zip' })
+      await sendBlobTransfer(zipBlob, {
+        name: `${rootFolder}.zip`,
+        mimeType: 'application/zip',
+        isFolder: true,
+        fileCount: entries.length,
+      })
+    } catch {
+      setDeliveryError('Could not package folder for sending.')
+    }
+  }
+
+  const handleFileInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    setShowMediaMenu(false)
+    if (selected.length) await sendFiles(selected)
+  }
+
+  const handleFolderInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    setShowMediaMenu(false)
+    if (selected.length) await sendFolder(selected)
+  }
+
+  const handleChatDragEnter = (event: React.DragEvent) => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    dragDepthRef.current += 1
+    setIsDraggingFiles(true)
+  }
+
+  const handleChatDragOver = (event: React.DragEvent) => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+  }
+
+  const handleChatDragLeave = (event: React.DragEvent) => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setIsDraggingFiles(false)
+  }
+
+  const handleChatDrop = async (event: React.DragEvent) => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    dragDepthRef.current = 0
+    setIsDraggingFiles(false)
+    if (!user) return
+    const { files, hasFolder, folderName } = await collectDroppedEntries(event.dataTransfer.items)
+    if (!files.length) return
+    if (hasFolder) {
+      await sendFolder(files, folderName || 'folder')
+    } else {
+      await sendFiles(files)
+    }
+  }
+
   const exportHistory = () => {
-    const blob = new Blob([JSON.stringify(messages, null, 2)], { type: 'application/json' })
+    const cleaned = messages.map(({ transferProgress: _tp, transferDirection: _td, ...rest }) => rest)
+    const blob = new Blob([JSON.stringify(cleaned, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -1198,7 +1596,20 @@ function App() {
         </div>
       </aside>
 
-      <section className={`chat-panel${callActive ? ' call-active' : ''}`}>
+      <section
+        className={`chat-panel${callActive ? ' call-active' : ''}`}
+        onDragEnter={handleChatDragEnter}
+        onDragOver={handleChatDragOver}
+        onDragLeave={handleChatDragLeave}
+        onDrop={handleChatDrop}
+      >
+        {isDraggingFiles && !callActive && (
+          <div className="drop-overlay">
+            <Paperclip size={28} />
+            <strong>Drop files or folders to send</strong>
+            <span>Any file type · End-to-end encrypted</span>
+          </div>
+        )}
         <header className="chat-header">
           <div><div className="avatar small-avatar">{partner[0]}</div><div><strong>{partner}</strong><p><span className="online-dot" /> Secure connection</p></div></div>
           <div className="header-actions"><button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={18} /></button><button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={18} /></button><button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={18} /></button></div>
@@ -1256,18 +1667,83 @@ function App() {
         <div className="messages" ref={messagesRef} onScroll={handleMessageScroll}>
           <div className="encryption-divider"><LockKeyhole size={12} /> Messages are encrypted on this device</div>
           {deliveryError && <div className="auth-error message-error">{deliveryError}</div>}
-          {orderedMessages.map(message => (
-            <div key={message.id} className={`message-row ${message.sender === user.username ? 'sent' : 'received'}`}>
-              {message.sender !== user.username && <div className="message-avatar">{message.sender[0]}</div>}
-              <div className="message-content"><div className="bubble">{message.text}</div><div className="message-meta">{message.time}{message.sender === user.username && <><CheckCheck size={13} /><span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : 'Delivered'}</span></>}</div></div>
-            </div>
-          ))}
+          {orderedMessages.map(message => {
+            const mediaUrl = mediaUrls[message.id]
+            const fileMeta = message.fileMeta
+            const previewKind = fileMeta ? inferPreviewKind(fileMeta.mimeType, fileMeta.name) : 'file'
+            const isTransferring = Boolean(message.transferDirection)
+            return (
+              <div key={message.id} className={`message-row ${message.sender === user.username ? 'sent' : 'received'}`}>
+                {message.sender !== user.username && <div className="message-avatar">{message.sender[0]}</div>}
+                <div className="message-content">
+                  <div className="bubble">
+                    {fileMeta ? (
+                      <div className="media-bubble">
+                        {mediaUrl && !isTransferring && previewKind === 'image' && (
+                          <a href={mediaUrl} download={fileMeta.name} title={`Download ${fileMeta.name}`}>
+                            <img className="media-image" src={mediaUrl} alt={fileMeta.name} />
+                          </a>
+                        )}
+                        {mediaUrl && !isTransferring && previewKind === 'video' && (
+                          <video className="media-video" src={mediaUrl} controls playsInline />
+                        )}
+                        {mediaUrl && !isTransferring && previewKind === 'audio' && (
+                          <audio className="media-audio" src={mediaUrl} controls />
+                        )}
+                        <div className="file-card">
+                          <div className="file-card-icon">
+                            {fileMeta.isFolder ? <FolderArchive size={19} /> : <FileIcon size={19} />}
+                          </div>
+                          <div className="file-card-info">
+                            <strong title={fileMeta.name}>{fileMeta.name}</strong>
+                            <span>
+                              {formatBytes(fileMeta.size)}
+                              {fileMeta.isFolder && fileMeta.fileCount ? ` · ${fileMeta.fileCount} file${fileMeta.fileCount === 1 ? '' : 's'}` : ''}
+                              {isTransferring ? ` · ${message.transferDirection === 'sending' ? 'Sending' : 'Receiving'} ${message.transferProgress ?? 0}%` : ''}
+                            </span>
+                          </div>
+                          {isTransferring ? (
+                            <button className="file-action-button" aria-label="Cancel transfer" title="Cancel" onClick={() => cancelTransfer(message.id)}><X size={16} /></button>
+                          ) : mediaUrl ? (
+                            <a className="file-action-button" href={mediaUrl} download={fileMeta.name} aria-label={`Download ${fileMeta.name}`} title="Download"><Download size={16} /></a>
+                          ) : null}
+                        </div>
+                        {isTransferring && (
+                          <div className="transfer-progress">
+                            <div className="transfer-progress-bar" style={{ width: `${message.transferProgress ?? 0}%` }} />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      message.text
+                    )}
+                  </div>
+                  <div className="message-meta">{message.time}{message.sender === user.username && <><CheckCheck size={13} /><span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : 'Delivered'}</span></>}</div>
+                </div>
+              </div>
+            )
+          })}
           <div ref={endRef} />
         </div>
 
         <footer className="composer">
           {showEmoji && <div className="emoji-picker">{['😀','😂','🥰','😍','😎','🤍','🔥','✨','👍','🎉','🚀','🔒'].map(emoji => <button key={emoji} onClick={() => { setDraft(value => value + emoji); setShowEmoji(false) }}>{emoji}</button>)}</div>}
-          <button aria-label="Choose emoji" title="Choose emoji" className="emoji-button" onClick={() => setShowEmoji(value => !value)}>☺</button>
+          {showMediaMenu && (
+            <div className="media-menu" role="menu" aria-label="Send media options">
+              <button type="button" role="menuitem" onClick={() => fileInputRef.current?.click()}>
+                <div className="media-menu-icon"><FileUp size={18} /></div>
+                <div><strong>Send files / media</strong><span>Photos, videos, audio, any file</span></div>
+              </button>
+              <button type="button" role="menuitem" onClick={() => folderInputRef.current?.click()}>
+                <div className="media-menu-icon"><FolderUp size={18} /></div>
+                <div><strong>Send folder</strong><span>Any folder (packed as .zip)</span></div>
+              </button>
+            </div>
+          )}
+          <input ref={fileInputRef} className="hidden-file-input" type="file" multiple onChange={handleFileInputChange} />
+          <input ref={folderInputRef} className="hidden-file-input" type="file" multiple {...({ webkitdirectory: '', directory: '' } as any)} onChange={handleFolderInputChange} />
+          <button aria-label="Choose emoji" title="Choose emoji" className="emoji-button" onClick={() => { setShowMediaMenu(false); setShowEmoji(value => !value) }}>☺</button>
+          <button aria-label="Send media, file, or folder" title="Send media, file, or folder" className={`attach-button${showMediaMenu ? ' active' : ''}`} onClick={() => { setShowEmoji(false); setShowMediaMenu(value => !value) }}><Paperclip size={18} /></button>
           <textarea value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage() } }} placeholder="Write a secure message…" rows={1} />
           <button aria-label="Send message" title="Send message" className="send-button" onClick={sendMessage} disabled={!draft.trim()}><ArrowUp size={18} /></button>
         </footer>

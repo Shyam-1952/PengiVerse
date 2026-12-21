@@ -114,6 +114,26 @@ wss.on('connection', socket => {
       return
     }
 
+    if (['file_start', 'file_chunk', 'file_end', 'file_cancel', 'file_ack'].includes(message.type)) {
+      if (message.to !== partnerOf(user)) {
+        send(socket, { type: 'error', error: 'Media can only be sent to the paired user' })
+        return
+      }
+      if (!message.id) {
+        send(socket, { type: 'error', error: 'Transfer id is required' })
+        return
+      }
+      const destination = users.get(partnerOf(user))
+      if (!destination) {
+        if (message.type === 'file_start') {
+          send(socket, { type: 'delivery_error', id: message.id, error: 'Recipient is offline' })
+        }
+        return
+      }
+      send(destination, { ...message, from: user })
+      return
+    }
+
     if (['recording_started', 'recording_stopped'].includes(message.type) && user !== 'Admin') {
       send(socket, { type: 'error', error: 'Recording control is restricted to Admin' })
       return
