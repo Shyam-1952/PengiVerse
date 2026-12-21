@@ -251,3 +251,70 @@ export function inferPreviewKind(mimeType: string, name: string): 'image' | 'vid
   if (/\.(mp3|wav|flac|m4a|aac|opus|oga)$/.test(lower)) return 'audio'
   return 'file'
 }
+
+export function signalingHttpBase(wsUrl: string): string {
+  return wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '')
+}
+
+export async function importVaultKey(base64Key: string): Promise<CryptoKey> {
+  const raw = base64ToBytes(base64Key)
+  const copy = new Uint8Array(raw.byteLength)
+  copy.set(raw)
+  return crypto.subtle.importKey('raw', copy, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+}
+
+/**
+ * Encrypts a binary Blob into [12-byte IV][AES-GCM ciphertext] for Google Drive storage.
+ */
+export async function encryptBlobEnvelope(blob: Blob, key: CryptoKey): Promise<Uint8Array> {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const plaintext = new Uint8Array(await blob.arrayBuffer())
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext))
+  const out = new Uint8Array(12 + encrypted.byteLength)
+  out.set(iv, 0)
+  out.set(encrypted, 12)
+  return out
+}
+
+export async function decryptBlobEnvelope(envelope: Uint8Array, key: CryptoKey, mimeType: string): Promise<Blob> {
+  if (envelope.byteLength < 13) throw new Error('Encrypted media blob is too short')
+  const iv = new Uint8Array(12)
+  iv.set(envelope.subarray(0, 12))
+  const ct = new Uint8Array(envelope.byteLength - 12)
+  ct.set(envelope.subarray(12))
+  const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct)
+  return new Blob([plaintext], { type: mimeType || 'application/octet-stream' })
+}
+
+export function uploadEncryptedMediaWithProgress(
+  url: string,
+  token: string,
+  payload: Uint8Array,
+  onProgress: (percent: number) => void,
+): { promise: Promise<void>; abort: () => void } {
+  const xhr = new XMLHttpRequest()
+  const promise = new Promise<void>((resolve, reject) => {
+    xhr.open('POST', url, true)
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100)
+        resolve()
+      } else {
+        reject(new Error(`Drive upload failed (${xhr.status})`))
+      }
+    }
+    xhr.onerror = () => reject(new Error('Network error while uploading media to Drive'))
+    xhr.onabort = () => reject(Object.assign(new Error('Upload cancelled'), { aborted: true }))
+    const copy = new Uint8Array(payload.byteLength)
+    copy.set(payload)
+    xhr.send(copy)
+  })
+  return { promise, abort: () => xhr.abort() }
+}

@@ -5,12 +5,19 @@ import {
   MEDIA_DB_MAX_BYTES,
   buildZipFromFiles,
   collectDroppedEntries,
+  decryptBlobEnvelope,
   decryptBytes,
+  encryptBlobEnvelope,
   encryptBytes,
   formatBytes,
+  importVaultKey,
   inferPreviewKind,
+  signalingHttpBase,
+  uploadEncryptedMediaWithProgress,
   type FileMeta,
 } from './media'
+
+const DRIVE_AUTO_PREVIEW_MAX_BYTES = 10 * 1024 * 1024
 
 type Role = 'Administrator' | 'Standard User'
 type User = { username: 'Admin' | 'Penguin'; role: Role }
@@ -30,6 +37,7 @@ type Message = {
   fileMeta?: FileMeta
   transferProgress?: number
   transferDirection?: 'sending' | 'receiving'
+  driveStored?: boolean
 }
 
 const ACCOUNTS: Record<'Admin' | 'Penguin', { role: Role }> = {
@@ -233,11 +241,17 @@ function App() {
   const [showEmoji, setShowEmoji] = useState(false)
   const [showMediaMenu, setShowMediaMenu] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+  const [driveEnabled, setDriveEnabled] = useState(false)
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({})
   const mediaUrlsRef = useRef<Record<string, string>>({})
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const cancelledTransfersRef = useRef<Set<string>>(new Set())
+  const uploadAbortsRef = useRef<Map<string, () => void>>(new Map())
+  const storageKeyRef = useRef<CryptoKey | null>(null)
+  const driveEnabledRef = useRef(false)
+  const apiBaseRef = useRef('')
+  const downloadingMediaRef = useRef<Set<string>>(new Set())
   const incomingFilesRef = useRef<Map<string, {
     meta: FileMeta
     sender: 'Admin' | 'Penguin'
@@ -382,17 +396,18 @@ function App() {
     }
 
     const processIncomingMessage = async (message: any, allowRetryKeyExchange: boolean): Promise<'ok' | 'buffered' | 'failed'> => {
-      if (!keyRef.current) {
+      const decryptionKey = message.encScheme === 'vault' ? storageKeyRef.current : keyRef.current
+      if (!decryptionKey) {
         if (!pendingMessagesRef.current.some(item => item.id === message.id)) {
           pendingMessagesRef.current = [...pendingMessagesRef.current.slice(-49), message]
         }
-        await sendKeyExchange(socket, true)
+        if (message.encScheme !== 'vault') await sendKeyExchange(socket, true)
         return 'buffered'
       }
       const existing = await loadMessages()
       if (existing.some(item => item.id === message.id)) return 'ok'
       try {
-        const text = await decryptText(message.payload.cipher, message.payload.iv, keyRef.current)
+        const text = await decryptText(message.payload.cipher, message.payload.iv, decryptionKey)
         const received: Message = {
           id: message.id,
           sender: message.from,
@@ -410,7 +425,7 @@ function App() {
         retriedDecryptIdsRef.current.delete(message.id)
         return 'ok'
       } catch {
-        if (allowRetryKeyExchange && !retriedDecryptIdsRef.current.has(message.id)) {
+        if (allowRetryKeyExchange && message.encScheme !== 'vault' && !retriedDecryptIdsRef.current.has(message.id)) {
           retriedDecryptIdsRef.current.add(message.id)
           if (!pendingMessagesRef.current.some(item => item.id === message.id)) {
             pendingMessagesRef.current = [...pendingMessagesRef.current.slice(-49), message]
@@ -421,6 +436,107 @@ function App() {
         setDeliveryError('Could not decrypt a received message. Ask your partner to refresh and reconnect.')
         return 'failed'
       }
+    }
+
+    const fetchAndDecryptDriveMedia = async (id: string, meta: FileMeta): Promise<string | null> => {
+      if (mediaUrlsRef.current[id]) return mediaUrlsRef.current[id]
+      if (!storageKeyRef.current || !sessionTokenRef.current || !apiBaseRef.current) return null
+      if (downloadingMediaRef.current.has(id)) return null
+      downloadingMediaRef.current.add(id)
+      try {
+        setMessages(current => current.map(item => item.id === id ? { ...item, transferDirection: 'receiving', transferProgress: 0 } : item))
+        const res = await fetch(`${apiBaseRef.current}/api/media/${encodeURIComponent(id)}`, {
+          headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+        })
+        if (!res.ok) throw new Error(`Media download failed (${res.status})`)
+        const envelope = new Uint8Array(await res.arrayBuffer())
+        const blob = await decryptBlobEnvelope(envelope, storageKeyRef.current, meta.mimeType)
+        const url = URL.createObjectURL(blob)
+        mediaUrlsRef.current = { ...mediaUrlsRef.current, [id]: url }
+        setMediaUrls(current => ({ ...current, [id]: url }))
+        await saveMediaBlob(id, blob)
+        setMessages(current => current.map(item => item.id === id ? { ...item, transferDirection: undefined, transferProgress: 100 } : item))
+        return url
+      } catch {
+        setMessages(current => current.map(item => item.id === id ? { ...item, transferDirection: undefined } : item))
+        return null
+      } finally {
+        downloadingMediaRef.current.delete(id)
+      }
+    }
+
+    const hydrateDriveHistory = async (vaultKey: CryptoKey, wsUrl: string, token: string) => {
+      const apiBase = signalingHttpBase(wsUrl)
+      try {
+        const res = await fetch(`${apiBase}/api/messages`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = await res.json() as { enabled?: boolean; messages?: any[] }
+        if (!data.enabled || !Array.isArray(data.messages)) return
+        const hydrated: Message[] = []
+        const autoDownloadQueue: { id: string; meta: FileMeta }[] = []
+        for (const rec of data.messages) {
+          if (!rec?.id) continue
+          if (rec.kind === 'drive_file' && rec.meta?.cipher && rec.meta?.iv) {
+            try {
+              const metaBytes = await decryptBytes(rec.meta.cipher, rec.meta.iv, vaultKey)
+              const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as FileMeta
+              const msg: Message = {
+                id: rec.id,
+                sender: rec.from,
+                senderId: rec.from,
+                text: meta.name || 'file',
+                time: rec.time || '',
+                sentAt: rec.sentAt ?? Date.now(),
+                encrypted: true,
+                status: 'delivered',
+                fileMeta: meta,
+                driveStored: true,
+              }
+              hydrated.push(msg)
+              await saveMessage(msg)
+              if (!mediaUrlsRef.current[rec.id] && meta.size <= DRIVE_AUTO_PREVIEW_MAX_BYTES) {
+                autoDownloadQueue.push({ id: rec.id, meta })
+              }
+            } catch { /* skip unreadable record */ }
+          } else if (rec.payload?.cipher && rec.payload?.iv && rec.encScheme === 'vault') {
+            try {
+              const text = await decryptText(rec.payload.cipher, rec.payload.iv, vaultKey)
+              const msg: Message = {
+                id: rec.id,
+                sender: rec.from,
+                senderId: rec.from,
+                text,
+                time: rec.time || '',
+                sentAt: rec.sentAt ?? Date.now(),
+                encrypted: true,
+                cipher: rec.payload.cipher,
+                iv: rec.payload.iv,
+                status: 'delivered',
+                driveStored: true,
+              }
+              hydrated.push(msg)
+              await saveLocalEncrypted(msg, text)
+            } catch { /* skip unreadable record */ }
+          }
+        }
+        if (hydrated.length > 0 && !disposed) {
+          setMessages(current => {
+            const byId = new Map<string, Message>()
+            for (const item of current) byId.set(item.id, item)
+            for (const item of hydrated) {
+              const existing = byId.get(item.id)
+              byId.set(item.id, existing ? { ...existing, ...item, text: item.text || existing.text } : item)
+            }
+            return Array.from(byId.values()).sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0))
+          })
+        }
+        for (const item of autoDownloadQueue) {
+          if (disposed) break
+          await fetchAndDecryptDriveMedia(item.id, item.meta)
+        }
+      } catch { /* Drive sync unavailable temporarily */ }
     }
 
     const flushPendingIce = async (peer: RTCPeerConnection) => {
@@ -437,6 +553,7 @@ function App() {
     const connect = async () => {
       if (disposed) return
       const url = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
+      apiBaseRef.current = signalingHttpBase(url)
       const currentSocket = new WebSocket(url)
       socket = currentSocket
       signalingRef.current = currentSocket
@@ -481,6 +598,21 @@ function App() {
             saveSession({ username: usernameValue, role: resolvedRole, token: message.token })
             passwordRef.current = ''
           }
+          const isDriveOn = Boolean(message.driveEnabled && typeof message.storageKey === 'string' && message.storageKey)
+          driveEnabledRef.current = isDriveOn
+          setDriveEnabled(isDriveOn)
+          if (isDriveOn) {
+            try {
+              const vaultKey = await importVaultKey(message.storageKey)
+              storageKeyRef.current = vaultKey
+              const activeToken = sessionTokenRef.current || message.token
+              const wsUrl = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
+              if (activeToken) hydrateDriveHistory(vaultKey, wsUrl, activeToken).catch(() => undefined)
+            } catch {
+              driveEnabledRef.current = false
+              setDriveEnabled(false)
+            }
+          }
           setPassword('')
           await sendKeyExchange(socket, true)
         }
@@ -517,6 +649,33 @@ function App() {
           setDeliveryError(message.error)
           cancelledTransfersRef.current.add(message.id)
           setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'failed', transferDirection: undefined } : item))
+        }
+        if (message.type === 'drive_file' && message.meta?.cipher && message.meta?.iv) {
+          if (!storageKeyRef.current) return
+          try {
+            const metaBytes = await decryptBytes(message.meta.cipher, message.meta.iv, storageKeyRef.current)
+            const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as FileMeta
+            const received: Message = {
+              id: message.id,
+              sender: message.from as 'Admin' | 'Penguin',
+              senderId: message.from as 'Admin' | 'Penguin',
+              text: meta.name || 'file',
+              time: message.time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              sentAt: message.sentAt ?? Date.now(),
+              encrypted: true,
+              status: 'delivered',
+              fileMeta: meta,
+              driveStored: true,
+            }
+            setMessages(current => current.some(item => item.id === received.id) ? current : [...current, received])
+            await saveMessage(received)
+            if (meta.size <= DRIVE_AUTO_PREVIEW_MAX_BYTES) {
+              await fetchAndDecryptDriveMedia(received.id, meta)
+            }
+          } catch {
+            setDeliveryError('Could not decrypt incoming Google Drive media metadata.')
+          }
+          return
         }
         if (message.type === 'file_ack') {
           setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'delivered', transferProgress: 100, transferDirection: undefined } : item))
@@ -764,6 +923,12 @@ function App() {
     passwordRef.current = ''
     keyRef.current = null
     localKeyRef.current = null
+    storageKeyRef.current = null
+    driveEnabledRef.current = false
+    setDriveEnabled(false)
+    uploadAbortsRef.current.forEach(abort => abort())
+    uploadAbortsRef.current.clear()
+    downloadingMediaRef.current.clear()
     partnerKeyFingerprintRef.current = ''
     partnerOnlineRef.current = false
     pendingMessagesRef.current = []
@@ -797,7 +962,8 @@ function App() {
     const text = draft.trim()
     if (!text || !user) return
     setDeliveryError('')
-    const key = keyRef.current
+    const useVault = driveEnabledRef.current && Boolean(storageKeyRef.current)
+    const key = useVault ? storageKeyRef.current : keyRef.current
     if (!key) {
       setDeliveryError('Waiting for secure session key. Make sure both users are online.')
       return
@@ -809,7 +975,19 @@ function App() {
     try {
       const payload = await encryptText(text, key)
       const sentAt = Date.now()
-      const message: Message = { id: crypto.randomUUID(), sender: user.username, senderId: user.username, text: 'Encrypted message', time: new Date(sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), sentAt, encrypted: true, cipher: payload.cipher, iv: payload.iv, status: 'sending' }
+      const message: Message = {
+        id: crypto.randomUUID(),
+        sender: user.username,
+        senderId: user.username,
+        text: 'Encrypted message',
+        time: new Date(sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        sentAt,
+        encrypted: true,
+        cipher: payload.cipher,
+        iv: payload.iv,
+        status: 'sending',
+        driveStored: useVault,
+      }
       setMessages(current => [...current, { ...message, text }])
       if (localKeyRef.current) {
         try {
@@ -821,7 +999,15 @@ function App() {
       } else {
         await saveMessage({ ...message, text: 'Encrypted message' })
       }
-      signalingRef.current.send(JSON.stringify({ type: 'message', id: message.id, to: partnerOfUser(user.username), payload, time: message.time, sentAt }))
+      signalingRef.current.send(JSON.stringify({
+        type: 'message',
+        id: message.id,
+        to: partnerOfUser(user.username),
+        payload,
+        encScheme: useVault ? 'vault' : 'ecdh',
+        time: message.time,
+        sentAt,
+      }))
       setDraft('')
     } catch {
       setDeliveryError('Message encryption or delivery failed.')
@@ -831,10 +1017,45 @@ function App() {
   const cancelTransfer = (id: string) => {
     cancelledTransfersRef.current.add(id)
     incomingFilesRef.current.delete(id)
+    const abortUpload = uploadAbortsRef.current.get(id)
+    if (abortUpload) {
+      abortUpload()
+      uploadAbortsRef.current.delete(id)
+    }
     if (user && signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'file_cancel', id, to: partnerOfUser(user.username) }))
     }
     setMessages(current => current.map(item => item.id === id ? { ...item, status: 'failed', transferDirection: undefined, text: item.fileMeta ? `${item.fileMeta.name} (cancelled)` : 'Transfer cancelled' } : item))
+  }
+
+  const loadDriveMedia = async (message: Message) => {
+    const fileMeta = message.fileMeta
+    if (!fileMeta || mediaUrlsRef.current[message.id]) return
+    if (!storageKeyRef.current || !sessionTokenRef.current || !apiBaseRef.current) {
+      setDeliveryError('Google Drive session is not ready.')
+      return
+    }
+    if (downloadingMediaRef.current.has(message.id)) return
+    downloadingMediaRef.current.add(message.id)
+    try {
+      setMessages(current => current.map(item => item.id === message.id ? { ...item, transferDirection: 'receiving', transferProgress: 0 } : item))
+      const res = await fetch(`${apiBaseRef.current}/api/media/${encodeURIComponent(message.id)}`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      if (!res.ok) throw new Error(`Could not load media from Drive (${res.status})`)
+      const envelope = new Uint8Array(await res.arrayBuffer())
+      const blob = await decryptBlobEnvelope(envelope, storageKeyRef.current, fileMeta.mimeType)
+      const url = URL.createObjectURL(blob)
+      mediaUrlsRef.current = { ...mediaUrlsRef.current, [message.id]: url }
+      setMediaUrls(current => ({ ...current, [message.id]: url }))
+      await saveMediaBlob(message.id, blob)
+      setMessages(current => current.map(item => item.id === message.id ? { ...item, transferDirection: undefined, transferProgress: 100 } : item))
+    } catch (error) {
+      setDeliveryError(error instanceof Error ? error.message : 'Failed to load media from Google Drive.')
+      setMessages(current => current.map(item => item.id === message.id ? { ...item, transferDirection: undefined } : item))
+    } finally {
+      downloadingMediaRef.current.delete(message.id)
+    }
   }
 
   const sendBlobTransfer = async (
@@ -843,7 +1064,8 @@ function App() {
   ) => {
     if (!user) return
     setDeliveryError('')
-    const key = keyRef.current
+    const useDrive = driveEnabledRef.current && Boolean(storageKeyRef.current && sessionTokenRef.current && apiBaseRef.current)
+    const key = useDrive ? storageKeyRef.current : keyRef.current
     const ws = signalingRef.current
     if (!key) {
       setDeliveryError('Waiting for secure session key. Make sure both users are online.')
@@ -883,10 +1105,56 @@ function App() {
       encrypted: true,
       status: 'sending',
       fileMeta: meta,
-      transferProgress: totalChunks === 0 ? 100 : 0,
+      transferProgress: 0,
       transferDirection: 'sending',
+      driveStored: useDrive,
     }
     setMessages(current => [...current, msg])
+
+    if (useDrive && storageKeyRef.current && sessionTokenRef.current && apiBaseRef.current) {
+      try {
+        const envelope = await encryptBlobEnvelope(blob, storageKeyRef.current)
+        if (cancelledTransfersRef.current.has(id)) return
+        const { promise, abort } = uploadEncryptedMediaWithProgress(
+          `${apiBaseRef.current}/api/media/${encodeURIComponent(id)}`,
+          sessionTokenRef.current,
+          envelope,
+          percent => {
+            setMessages(current => current.map(item => item.id === id ? { ...item, transferProgress: percent } : item))
+          },
+        )
+        uploadAbortsRef.current.set(id, abort)
+        await promise
+        uploadAbortsRef.current.delete(id)
+        if (cancelledTransfersRef.current.has(id)) return
+        const metaEncrypted = await encryptBytes(new TextEncoder().encode(JSON.stringify(meta)), storageKeyRef.current)
+        ws.send(JSON.stringify({ type: 'drive_file', id, to: partnerName, time, sentAt, meta: metaEncrypted }))
+        await saveMediaBlob(id, blob)
+        const persisted: Message = {
+          id,
+          sender: user.username,
+          senderId: user.username,
+          text: meta.name,
+          time,
+          sentAt,
+          encrypted: true,
+          status: 'delivered',
+          fileMeta: meta,
+          driveStored: true,
+        }
+        await saveMessage(persisted)
+        setMessages(current => current.map(item => item.id === id ? { ...item, transferProgress: 100, transferDirection: undefined, status: 'delivered' } : item))
+      } catch (error: any) {
+        uploadAbortsRef.current.delete(id)
+        if (!cancelledTransfersRef.current.has(id) && !error?.aborted) {
+          setDeliveryError(error instanceof Error ? error.message : 'Google Drive upload failed.')
+          setMessages(current => current.map(item => item.id === id ? { ...item, status: 'failed', transferDirection: undefined } : item))
+        }
+      } finally {
+        cancelledTransfersRef.current.delete(id)
+      }
+      return
+    }
 
     try {
       const metaEncrypted = await encryptBytes(new TextEncoder().encode(JSON.stringify(meta)), key)
@@ -1665,7 +1933,7 @@ function App() {
         )}
 
         <div className="messages" ref={messagesRef} onScroll={handleMessageScroll}>
-          <div className="encryption-divider"><LockKeyhole size={12} /> Messages are encrypted on this device</div>
+          <div className="encryption-divider"><LockKeyhole size={12} /> {driveEnabled ? 'End-to-end encrypted · Synced with Google Drive' : 'Messages are encrypted on this device'}</div>
           {deliveryError && <div className="auth-error message-error">{deliveryError}</div>}
           {orderedMessages.map(message => {
             const mediaUrl = mediaUrls[message.id]
@@ -1706,6 +1974,8 @@ function App() {
                             <button className="file-action-button" aria-label="Cancel transfer" title="Cancel" onClick={() => cancelTransfer(message.id)}><X size={16} /></button>
                           ) : mediaUrl ? (
                             <a className="file-action-button" href={mediaUrl} download={fileMeta.name} aria-label={`Download ${fileMeta.name}`} title="Download"><Download size={16} /></a>
+                          ) : (driveEnabled || message.driveStored) ? (
+                            <button className="file-action-button" aria-label={`Load ${fileMeta.name} from Drive`} title="Load from Google Drive" onClick={() => loadDriveMedia(message)}><Download size={16} /></button>
                           ) : null}
                         </div>
                         {isTransferring && (

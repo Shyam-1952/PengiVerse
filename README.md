@@ -59,6 +59,31 @@ VITE_SIGNALING_URL=ws://localhost:8080
 
 For reliable camera/microphone access, use the HTTPS GitHub Pages URL and the WSS signaling endpoint.
 
+## Optional: Shared Google Drive storage (offline sync)
+
+You can connect **one dedicated Google Drive account** (15 GB free) to the signaling server on Render so encrypted messages and encrypted media sync across devices and deliver even when your partner is offline.
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.
+2. Configure the **OAuth consent screen** (External) and switch it to **In production** (otherwise Google expires refresh tokens every 7 days).
+3. Create an **OAuth 2.0 Client ID** of type **Desktop app** (or **Web application** with authorized redirect URI `http://127.0.0.1:53682/callback`).
+4. Run the one-time local helper with your dedicated PengiVerse Google account to get the refresh token:
+
+```powershell
+cd liquidcomm/signaling-server
+$env:GOOGLE_DRIVE_CLIENT_ID = "your-client-id"
+$env:GOOGLE_DRIVE_CLIENT_SECRET = "your-client-secret"
+node get-drive-token.js
+```
+
+5. Add these environment variables in **Render → `pengiverse-signaling` → Environment** (do not commit them):
+   - `GOOGLE_DRIVE_CLIENT_ID`
+   - `GOOGLE_DRIVE_CLIENT_SECRET`
+   - `GOOGLE_DRIVE_REFRESH_TOKEN`
+   - `GOOGLE_DRIVE_FOLDER_ID` *(optional — automatically creates a `PengiVerse/` folder if omitted)*
+   - `STORAGE_ENCRYPTION_KEY` *(optional — set a strong random passphrase so Drive history stays readable even if login passwords change)*
+
+All messages, file metadata, and media bytes are encrypted in the browser with AES-GCM 256-bit before uploading to Google Drive (`drive.file` scope only). If the Drive variables are not set, the app automatically falls back to local-first relay mode.
+
 ## Security
 
 - Private message payloads are encrypted with Web Crypto AES-GCM before signaling.
