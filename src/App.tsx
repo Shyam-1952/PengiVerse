@@ -147,11 +147,20 @@ function keyFingerprint(jwk: JsonWebKey | undefined): string {
   return `${jwk.x}.${jwk.y}`
 }
 
+function normalizeUsername(raw: string): 'Admin' | 'Penguin' | null {
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'admin') return 'Admin'
+  if (lower === 'penguin') return 'Penguin'
+  return null
+}
+
 function App() {
   const initialSession = useRef<SavedSession | null>(loadSavedSession())
   const [user, setUser] = useState<User | null>(
     initialSession.current ? { username: initialSession.current.username, role: initialSession.current.role } : null,
   )
+  const [pendingLogin, setPendingLogin] = useState<User | null>(null)
+  const [signingIn, setSigningIn] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [authError, setAuthError] = useState('')
@@ -246,9 +255,11 @@ function App() {
     return () => { cancelled = true }
   }, [user?.username])
 
+  const activeUsername = user?.username ?? pendingLogin?.username ?? null
+
   useEffect(() => {
-    const usernameValue = user?.username
-    if (!usernameValue) return
+    if (!activeUsername) return
+    const usernameValue = activeUsername
     const partnerName = partnerOfUser(usernameValue)
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
@@ -350,6 +361,8 @@ function App() {
         } else {
           disposed = true
           clearSession()
+          setSigningIn(false)
+          setPendingLogin(null)
           setUser(null)
         }
       }
@@ -361,12 +374,17 @@ function App() {
         if (message.type === 'registered') {
           setConnectionStatus('Connected')
           setDeliveryError('')
+          setAuthError('')
+          setSigningIn(false)
           const resolvedRole: Role = message.role === 'Administrator' || message.role === 'Standard User'
             ? message.role
             : ACCOUNTS[usernameValue].role
-          if (message.role === 'Administrator' || message.role === 'Standard User') {
-            setUser(current => current && current.role !== message.role ? { ...current, role: message.role } : current)
-          }
+          setUser(current => (
+            current && current.username === usernameValue && current.role === resolvedRole
+              ? current
+              : { username: usernameValue, role: resolvedRole }
+          ))
+          setPendingLogin(null)
           if (typeof message.token === 'string' && message.token) {
             sessionTokenRef.current = message.token
             saveSession({ username: usernameValue, role: resolvedRole, token: message.token })
@@ -385,6 +403,8 @@ function App() {
           pendingMessagesRef.current = []
           setConnectionStatus('Authentication rejected')
           setAuthError(message.error || 'Invalid username or password.')
+          setSigningIn(false)
+          setPendingLogin(null)
           setPassword('')
           setUser(null)
         }
@@ -502,24 +522,27 @@ function App() {
       socket?.close()
       if (signalingRef.current === socket) signalingRef.current = null
     }
-  }, [user?.username])
+  }, [activeUsername])
 
   const handleLogin = (event: React.FormEvent) => {
     event.preventDefault()
+    if (signingIn) return
     if (!isSecureCommunicationContext()) {
       setAuthError(secureContextError())
       return
     }
-    const normalized = username.trim() as 'Admin' | 'Penguin'
-    const account = ACCOUNTS[normalized]
-    if (!account || !password) {
+    const normalized = normalizeUsername(username)
+    if (!normalized || !password) {
       setAuthError('Invalid username or password.')
       return
     }
+    const account = ACCOUNTS[normalized]
+    clearSession()
     passwordRef.current = password
     sessionTokenRef.current = ''
-    setUser({ username: normalized, role: account.role })
     setAuthError('')
+    setSigningIn(true)
+    setPendingLogin({ username: normalized, role: account.role })
   }
 
   const handleLogout = () => {
@@ -549,6 +572,8 @@ function App() {
     setShowDeviceSettings(false)
     setDeliveryError('')
     setAuthError('')
+    setSigningIn(false)
+    setPendingLogin(null)
     setUsername('')
     setPassword('')
     setConnectionStatus('Local session')
@@ -1122,7 +1147,7 @@ function App() {
             <label>Username<input value={username} onChange={e => setUsername(e.target.value)} placeholder="Enter username" autoComplete="username" /></label>
             <label>Password<input value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter password" type="password" autoComplete="current-password" /></label>
             {authError && <p className="auth-error">{authError}</p>}
-            <button className="primary-button" type="submit">Continue <ArrowUp size={18} /></button>
+            <button className="primary-button" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : <>Continue <ArrowUp size={18} /></>}</button>
           </form>
           <div className="security-note"><LockKeyhole size={14} /> End-to-end encrypted session</div>
         </section>
