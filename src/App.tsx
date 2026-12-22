@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FlipHorizontal2, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, Scan, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Camera, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FlipHorizontal2, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, Scan, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { CameraCaptureModal } from './CameraCaptureModal'
 import {
   captureBestAudioStream,
   captureBestVideoStream,
@@ -455,6 +456,7 @@ function App() {
   const [favInput, setFavInput] = useState('')
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav' | 'sticker'>('emoji')
   const [showWatch, setShowWatch] = useState(false)
+  const [showCameraModal, setShowCameraModal] = useState(false)
   const [showLogoutModal, setShowLogoutModal] = useState(false)
   const [watchState, setWatchState] = useState<WatchSyncState>({ url: '', playing: false, time: 0, seq: 0 })
   const [watchDriveVideos, setWatchDriveVideos] = useState<WatchDriveVideo[]>([])
@@ -774,6 +776,7 @@ function App() {
         setShowGallery(false)
         setShowSpace(false)
         setShowWatch(false)
+        setShowCameraModal(false)
         setShowLogoutModal(false)
         setShowDoodle(false)
         setShowGames(false)
@@ -2052,6 +2055,7 @@ function App() {
     setShowScheduled(false)
     setScheduledItems([])
     setShowWatch(false)
+    setShowCameraModal(false)
     setWatchDriveVideos([])
     setWatchDriveUploadPct(null)
     setWatchDriveError('')
@@ -4881,6 +4885,10 @@ function App() {
           )}
           {showMediaMenu && (
             <div className="media-menu" role="menu" aria-label="Send media options">
+              <button type="button" role="menuitem" onClick={() => { setShowMediaMenu(false); setShowCameraModal(true) }}>
+                <div className="media-menu-icon"><Camera size={18} /></div>
+                <div><strong>Camera</strong><span>Take photo or record video</span></div>
+              </button>
               <button type="button" role="menuitem" onClick={() => fileInputRef.current?.click()}>
                 <div className="media-menu-icon"><FileUp size={18} /></div>
                 <div><strong>Send files / media</strong><span>Photos, videos, audio, any file</span></div>
@@ -5397,6 +5405,17 @@ function App() {
           hasPin={Boolean(lockSettings.pinHash)}
           error={lockError}
           onUnlock={handleUnlock}
+        />
+      )}
+
+      {showCameraModal && (
+        <CameraCaptureModal
+          onCapture={file => {
+            setShowCameraModal(false)
+            setMultiCaption('')
+            setPendingFiles([file])
+          }}
+          onClose={() => setShowCameraModal(false)}
         />
       )}
 
