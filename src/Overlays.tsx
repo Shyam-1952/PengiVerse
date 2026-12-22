@@ -84,7 +84,7 @@ export function MediaGalleryDrawer({
                 return (
                   <div key={item.id} className="gallery-card">
                     <div className="gallery-thumb">
-                      {url && kind === 'image' && <img src={url} alt={item.fileMeta.name} />}
+                      {url && kind === 'image' && <img src={url} alt={item.fileMeta.name} loading="lazy" decoding="async" />}
                       {url && kind === 'video' && <video src={url} muted playsInline preload="metadata" />}
                       {(!url || (kind !== 'image' && kind !== 'video')) && (
                         <div className="gallery-placeholder">

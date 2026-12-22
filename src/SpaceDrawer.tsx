@@ -1,5 +1,13 @@
-import { useState } from 'react'
-import { CalendarHeart, CornerUpRight, Plus, Star, Trash2, Trophy, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { CalendarHeart, CornerUpRight, MessageSquare, Plus, Star, Trash2, Trophy, X } from 'lucide-react'
+import { getDailyQuestion, triggerConfetti } from './enhancements'
+
+export type PlaylistItem = {
+  id: string
+  title: string
+  url: string
+  addedBy: 'Admin' | 'Penguin'
+}
 
 export type SpecialDateItem = {
   id: string
@@ -28,6 +36,7 @@ export type SharedSpace = {
   notes: string
   dates: SpecialDateItem[]
   scores?: AllGameScores
+  playlist?: PlaylistItem[]
 }
 
 export type StarredSummary = {
@@ -86,6 +95,7 @@ export function SpaceDrawer({
   onForwardStarred,
   onUnstar,
   onOpenMemory,
+  onAnswerDailyQuestion,
   onClose,
 }: {
   space: SharedSpace
@@ -99,6 +109,7 @@ export function SpaceDrawer({
   onForwardStarred: (text: string) => void
   onUnstar: (id: string) => void
   onOpenMemory: (id: string) => void
+  onAnswerDailyQuestion?: (question: string) => void
   onClose: () => void
 }) {
   const [tab, setTab] = useState<'dates' | 'memories' | 'starred' | 'scores'>('dates')
@@ -108,6 +119,13 @@ export function SpaceDrawer({
   const [emoji, setEmoji] = useState('💜')
 
   const scores = space.scores || DEFAULT_GAME_SCORES
+  const dailyQ = getDailyQuestion()
+
+  useEffect(() => {
+    if (space.dates.some(d => countdownLabel(d.date) === 'Today!')) {
+      triggerConfetti()
+    }
+  }, [])
 
   const addDate = (e: React.FormEvent) => {
     e.preventDefault()
@@ -153,6 +171,16 @@ export function SpaceDrawer({
 
           {tab === 'dates' && (
             <>
+              <div className="daily-question-card">
+                <label>Daily Question</label>
+                <p>{dailyQ}</p>
+                {onAnswerDailyQuestion && (
+                  <button type="button" className="secondary-button" onClick={() => { onAnswerDailyQuestion(`💬 Daily Question: "${dailyQ}"\n`); onClose() }}>
+                    <MessageSquare size={13} /> Answer in chat
+                  </button>
+                )}
+              </div>
+
               <div className="setting-group">
                 <label>Special Dates &amp; Countdowns</label>
                 {space.dates.length === 0 ? (

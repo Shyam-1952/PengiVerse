@@ -457,3 +457,141 @@ export async function subscribeWebPush(apiBase: string, token: string): Promise<
     return 'unavailable'
   }
 }
+
+/* === Display prefs, Theme mode (Dark default), Daily Questions, Curated Stickers, Last Seen, Confetti, Changelog === */
+export type FontSizePref = 'small' | 'default' | 'large'
+export type DensityPref = 'cozy' | 'compact'
+export type ThemeModePref = 'dark' | 'light' | 'system'
+
+export type DisplayPrefs = {
+  fontSize: FontSizePref
+  density: DensityPref
+  themeMode: ThemeModePref
+}
+
+const DISPLAY_PREFS_KEY = 'pengiverse-display-prefs'
+const CHANGELOG_SEEN_KEY = 'pengiverse-changelog-seen'
+export const CHANGELOG_VERSION = '2026.12.22-v7'
+
+export const CHANGELOG_ITEMS: { badge: string; title: string; detail: string }[] = [
+  { badge: 'Together', title: 'Live Co-Drawing & Watch Reactions', detail: 'Toggle Live mode on Doodle Pad to draw together in real time, add songs to a shared Watch Together queue, and send floating reactions.' },
+  { badge: 'Chat', title: 'Polls, Swipe-to-Reply & Auto-Grow Box', detail: 'Create encrypted in-chat polls, swipe right on mobile messages to reply, paste screenshots straight from clipboard, and see an unread divider.' },
+  { badge: 'Fun', title: 'Trivia, Daily Question & Sticker Packs', detail: 'Play Couple Trivia in Mini-Games, answer a Daily Question in Our Space, and search Penguin/Heart/Cozy sticker packs.' },
+  { badge: 'Calls', title: 'Live Call Stats & Audio Fallback', detail: 'View real-time RTT, bitrate, packet loss, and resolution during calls, with a one-tap switch to audio on weak networks.' },
+  { badge: 'Look', title: 'Last Seen, Confetti & Font/Density', detail: 'See partner local time & last seen when offline, celebrate Today! milestones with confetti, and tune font size, bubble spacing, or system theme.' },
+]
+
+export function hasSeenChangelog(): boolean {
+  try { return localStorage.getItem(CHANGELOG_SEEN_KEY) === CHANGELOG_VERSION } catch { return true }
+}
+
+export function markChangelogSeen() {
+  try { localStorage.setItem(CHANGELOG_SEEN_KEY, CHANGELOG_VERSION) } catch { /* ignore */ }
+}
+
+export function loadDisplayPrefs(): DisplayPrefs {
+  try {
+    const raw = localStorage.getItem(DISPLAY_PREFS_KEY)
+    if (!raw) return { fontSize: 'default', density: 'cozy', themeMode: 'dark' }
+    const p = JSON.parse(raw) as Partial<DisplayPrefs>
+    return {
+      fontSize: p.fontSize === 'small' || p.fontSize === 'large' ? p.fontSize : 'default',
+      density: p.density === 'compact' ? 'compact' : 'cozy',
+      themeMode: p.themeMode === 'light' || p.themeMode === 'system' ? p.themeMode : 'dark',
+    }
+  } catch {
+    return { fontSize: 'default', density: 'cozy', themeMode: 'dark' }
+  }
+}
+
+export function saveDisplayPrefs(prefs: DisplayPrefs) {
+  try { localStorage.setItem(DISPLAY_PREFS_KEY, JSON.stringify(prefs)) } catch { /* ignore */ }
+}
+
+export function applyDisplayPrefs(prefs: DisplayPrefs) {
+  const root = document.documentElement
+  root.dataset.fontSize = prefs.fontSize
+  root.dataset.density = prefs.density
+}
+
+export function resolveEffectiveTheme(mode: ThemeModePref): 'dark' | 'light' {
+  if (mode === 'light') return 'light'
+  if (mode === 'system' && typeof window !== 'undefined' && window.matchMedia) {
+    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  }
+  return 'dark'
+}
+
+export const DAILY_QUESTIONS = [
+  'What is one small thing today that made you think of me?',
+  'If we had a completely free Sunday tomorrow, how should we spend it?',
+  'What is a food you are secretly craving right now?',
+  'Which song best matches your mood today?',
+  'What is a favorite memory of us from the last few months?',
+  'If we could teleport anywhere for dinner tonight, where are we going?',
+  'What is one thing you are looking forward to most this week?',
+  'What cozy movie should we rewatch soon?',
+  'Tell me one compliment you have not said out loud yet today.',
+  'What is one tiny habit of mine you actually find cute?',
+]
+
+export function getDailyQuestion(now = new Date()): string {
+  const dayIndex = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86_400_000)
+  return DAILY_QUESTIONS[Math.abs(dayIndex) % DAILY_QUESTIONS.length]
+}
+
+export function formatLastSeen(lastSeenAt?: number, timezone?: string): string {
+  const parts: string[] = []
+  if (lastSeenAt && lastSeenAt > 0) {
+    const mins = Math.max(0, Math.round((Date.now() - lastSeenAt) / 60000))
+    if (mins < 1) parts.push('Last seen just now')
+    else if (mins < 60) parts.push(`Last seen ${mins}m ago`)
+    else if (mins < 1440) parts.push(`Last seen ${Math.round(mins / 60)}h ago`)
+    else parts.push(`Last seen ${Math.round(mins / 1440)}d ago`)
+  }
+  if (timezone) {
+    try {
+      const localTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: timezone })
+      parts.push(localTime)
+    } catch { /* invalid tz */ }
+  }
+  return parts.join(' · ')
+}
+
+export function triggerConfetti() {
+  if (typeof document === 'undefined') return
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+  const colors = ['#7c72f2', '#ff6b8b', '#39b885', '#f5b041', '#3b9be8', '#ffffff']
+  const host = document.createElement('div')
+  host.className = 'confetti-host'
+  for (let i = 0; i < 36; i += 1) {
+    const piece = document.createElement('span')
+    piece.className = 'confetti-piece'
+    piece.style.left = `${Math.random() * 100}%`
+    piece.style.background = colors[i % colors.length]
+    piece.style.animationDelay = `${Math.random() * 0.35}s`
+    piece.style.setProperty('--drift', `${(Math.random() - 0.5) * 160}px`)
+    host.appendChild(piece)
+  }
+  document.body.appendChild(host)
+  window.setTimeout(() => host.remove(), 2200)
+}
+
+function makeEmojiStickerUrl(emoji: string, bg: string, label: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160"><rect width="160" height="160" rx="34" fill="${bg}"/><text x="80" y="92" font-size="76" text-anchor="middle">${emoji}</text><text x="80" y="138" font-family="sans-serif" font-weight="700" font-size="18" fill="#ffffff" text-anchor="middle">${label}</text></svg>`
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+}
+
+export type CuratedSticker = { id: string; pack: 'penguins' | 'hearts' | 'cozy'; name: string; dataUrl: string }
+
+export const CURATED_STICKERS: CuratedSticker[] = [
+  { id: 'pg-hi', pack: 'penguins', name: 'penguin hi wave', dataUrl: makeEmojiStickerUrl('🐧', '#5b6ef5', 'HI!') },
+  { id: 'pg-hug', pack: 'penguins', name: 'penguin hug cozy', dataUrl: makeEmojiStickerUrl('🫂', '#6e5ce6', 'HUG!') },
+  { id: 'pg-ice', pack: 'penguins', name: 'penguin cold ice', dataUrl: makeEmojiStickerUrl('🧊', '#2d8bd8', 'CHILL') },
+  { id: 'ht-love', pack: 'hearts', name: 'heart love purple', dataUrl: makeEmojiStickerUrl('💜', '#7c5ce0', 'LOVE') },
+  { id: 'ht-miss', pack: 'hearts', name: 'heart miss you red', dataUrl: makeEmojiStickerUrl('❤️', '#d94f6c', 'MISS U') },
+  { id: 'ht-kiss', pack: 'hearts', name: 'kiss blush heart', dataUrl: makeEmojiStickerUrl('😘', '#e15b8c', 'KISS') },
+  { id: 'cz-coffee', pack: 'cozy', name: 'cozy coffee morning', dataUrl: makeEmojiStickerUrl('☕', '#a66b38', 'COFFEE') },
+  { id: 'cz-movie', pack: 'cozy', name: 'cozy movie night', dataUrl: makeEmojiStickerUrl('🎬', '#4b4e9e', 'MOVIE?') },
+  { id: 'cz-gn', pack: 'cozy', name: 'cozy goodnight moon', dataUrl: makeEmojiStickerUrl('🌙', '#2e3366', 'GOODNIGHT') },
+]

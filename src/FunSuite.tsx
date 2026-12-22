@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { ExternalLink, Gamepad2, Pause, Play, RefreshCw, Send, Shuffle, Sparkles, Trash2, Tv, Undo2, X } from 'lucide-react'
-import type { AllGameScores } from './SpaceDrawer'
+import { ExternalLink, Gamepad2, Pause, Play, Plus, RefreshCw, Send, Shuffle, SkipBack, SkipForward, Sparkles, Trash2, Tv, Undo2, X } from 'lucide-react'
+import { triggerConfetti } from './enhancements'
+import type { AllGameScores, PlaylistItem } from './SpaceDrawer'
 
 const URL_REGEX = /(https?:\/\/[^\s<>]+)/i
 
@@ -106,22 +107,44 @@ function loadYouTubeIframeApi(): Promise<any> {
   })
 }
 
+export type WatchReaction = { id: string; emoji: string }
+const WATCH_REACTIONS = ['😂', '❤️', '😮', '🔥', '👏']
+
 export function WatchTogetherModal({
   state,
+  playlist,
+  reactions,
+  onAddTrack,
+  onRemoveTrack,
+  onReact,
   onSync,
   onClose,
 }: {
   state: WatchSyncState
+  playlist: PlaylistItem[]
+  reactions: WatchReaction[]
+  onAddTrack: (title: string, url: string) => void
+  onRemoveTrack: (id: string) => void
+  onReact: (emoji: string) => void
   onSync: (action: 'load' | 'play' | 'pause' | 'seek', payload: { url?: string; time?: number }) => void
   onClose: () => void
 }) {
   const [urlInput, setUrlInput] = useState(state.url)
+  const [trackTitle, setTrackTitle] = useState('')
   const [ytApiFallback, setYtApiFallback] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const ytHostRef = useRef<HTMLDivElement>(null)
   const ytPlayerRef = useRef<any>(null)
   const suppressRef = useRef(false)
   const ytId = state.url ? extractYouTubeId(state.url) : null
+
+  const playIndex = (idx: number) => {
+    if (!playlist.length) return
+    const safe = ((idx % playlist.length) + playlist.length) % playlist.length
+    setYtApiFallback(false)
+    onSync('load', { url: playlist[safe].url, time: 0 })
+  }
+  const currentIdx = playlist.findIndex(p => p.url === state.url)
 
   useEffect(() => {
     setUrlInput(state.url)
@@ -226,6 +249,9 @@ export function WatchTogetherModal({
                 ) : (
                   <div ref={ytHostRef} className="yt-player-host" />
                 )}
+                <div className="watch-float-layer" aria-hidden="true">
+                  {reactions.map(r => <span key={r.id} className="watch-float-emoji">{r.emoji}</span>)}
+                </div>
               </div>
               {!ytApiFallback && (
                 <div className="watch-controls">
@@ -241,15 +267,21 @@ export function WatchTogetherModal({
             </div>
           ) : (
             <div className="watch-media-wrap">
-              <video
-                ref={videoRef}
-                src={state.url}
-                controls
-                playsInline
-                onPlay={() => { if (!suppressRef.current) onSync('play', { time: videoRef.current?.currentTime || 0 }) }}
-                onPause={() => { if (!suppressRef.current) onSync('pause', { time: videoRef.current?.currentTime || 0 }) }}
-                onSeeked={() => { if (!suppressRef.current) onSync('seek', { time: videoRef.current?.currentTime || 0 }) }}
-              />
+              <div className="watch-frame-wrap">
+                <video
+                  ref={videoRef}
+                  src={state.url}
+                  controls
+                  playsInline
+                  style={{ width: '100%', height: '100%' }}
+                  onPlay={() => { if (!suppressRef.current) onSync('play', { time: videoRef.current?.currentTime || 0 }) }}
+                  onPause={() => { if (!suppressRef.current) onSync('pause', { time: videoRef.current?.currentTime || 0 }) }}
+                  onSeeked={() => { if (!suppressRef.current) onSync('seek', { time: videoRef.current?.currentTime || 0 }) }}
+                />
+                <div className="watch-float-layer" aria-hidden="true">
+                  {reactions.map(r => <span key={r.id} className="watch-float-emoji">{r.emoji}</span>)}
+                </div>
+              </div>
               <div className="watch-controls">
                 <button type="button" className="secondary-button" onClick={() => onSync(state.playing ? 'pause' : 'play', { time: videoRef.current?.currentTime || 0 })}>
                   {state.playing ? <><Pause size={14} /> Pause for both</> : <><Play size={14} /> Play for both</>}
@@ -257,6 +289,54 @@ export function WatchTogetherModal({
               </div>
             </div>
           )}
+
+          {state.url && (
+            <div className="watch-react-bar">
+              {WATCH_REACTIONS.map(em => (
+                <button key={em} type="button" className="watch-react-btn" onClick={() => onReact(em)} aria-label={`React ${em}`}>{em}</button>
+              ))}
+              {playlist.length > 0 && (
+                <>
+                  <button type="button" className="secondary-button" title="Previous" onClick={() => playIndex(currentIdx - 1)}><SkipBack size={13} /></button>
+                  <button type="button" className="secondary-button" title="Next" onClick={() => playIndex(currentIdx + 1)}><SkipForward size={13} /></button>
+                  <button type="button" className="secondary-button" title="Shuffle" onClick={() => playIndex(Math.floor(Math.random() * playlist.length))}><Shuffle size={13} /></button>
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="profile-divider" />
+          <div className="setting-group">
+            <label>Shared Playlist / Queue ({playlist.length})</label>
+            <div className="pin-row">
+              <input value={trackTitle} onChange={e => setTrackTitle(e.target.value)} placeholder="Song / video title" maxLength={60} />
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={!urlInput.trim() || !/^https?:\/\//i.test(urlInput.trim())}
+                onClick={() => {
+                  onAddTrack(trackTitle.trim() || 'Saved track', urlInput.trim())
+                  setTrackTitle('')
+                }}
+              >
+                <Plus size={13} /> Save
+              </button>
+            </div>
+            {playlist.length > 0 && (
+              <div className="playlist-list">
+                {playlist.map((track, idx) => (
+                  <div key={track.id} className={`playlist-row${track.url === state.url ? ' active' : ''}`}>
+                    <button type="button" className="playlist-play" onClick={() => playIndex(idx)}>
+                      <Play size={12} /> <span>{track.title}</span>
+                    </button>
+                    <button type="button" className="date-del" aria-label={`Remove ${track.title}`} onClick={() => onRemoveTrack(track.id)}>
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -265,11 +345,26 @@ export function WatchTogetherModal({
 
 const DOODLE_COLORS = ['#ffffff', '#ff6b8b', '#7c72f2', '#39b885', '#3b9be8', '#f5b041', '#111218']
 
+export type LiveStrokeEvent = {
+  action: 'seg' | 'clear'
+  x0?: number
+  y0?: number
+  x1?: number
+  y1?: number
+  color?: string
+  size?: number
+  seq: number
+}
+
 export function DoodlePadModal({
+  incomingStroke,
+  onLiveStroke,
   onSend,
   onSaveSticker,
   onClose,
 }: {
+  incomingStroke?: LiveStrokeEvent | null
+  onLiveStroke?: (ev: Omit<LiveStrokeEvent, 'seq'>) => void
   onSend: (blob: Blob) => void
   onSaveSticker?: (blob: Blob) => void
   onClose: () => void
@@ -277,7 +372,9 @@ export function DoodlePadModal({
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [color, setColor] = useState('#ff6b8b')
   const [size, setSize] = useState(5)
+  const [liveMode, setLiveMode] = useState(true)
   const drawingRef = useRef(false)
+  const lastPtRef = useRef<{ x: number; y: number } | null>(null)
   const historyRef = useRef<ImageData[]>([])
 
   useEffect(() => {
@@ -287,6 +384,29 @@ export function DoodlePadModal({
     ctx.fillStyle = '#14151e'
     ctx.fillRect(0, 0, c.width, c.height)
   }, [])
+
+  // Render incoming partner live strokes
+  useEffect(() => {
+    if (!incomingStroke || !liveMode) return
+    const c = canvasRef.current
+    const ctx = c?.getContext('2d')
+    if (!c || !ctx) return
+    if (incomingStroke.action === 'clear') {
+      ctx.fillStyle = '#14151e'
+      ctx.fillRect(0, 0, c.width, c.height)
+      return
+    }
+    if (incomingStroke.action === 'seg' && typeof incomingStroke.x0 === 'number' && typeof incomingStroke.y0 === 'number' && typeof incomingStroke.x1 === 'number' && typeof incomingStroke.y1 === 'number') {
+      ctx.beginPath()
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      ctx.strokeStyle = incomingStroke.color || '#ffffff'
+      ctx.lineWidth = incomingStroke.size || 5
+      ctx.moveTo(incomingStroke.x0 * c.width, incomingStroke.y0 * c.height)
+      ctx.lineTo(incomingStroke.x1 * c.width, incomingStroke.y1 * c.height)
+      ctx.stroke()
+    }
+  }, [incomingStroke?.seq, liveMode])
 
   const getPt = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = canvasRef.current!
@@ -305,6 +425,7 @@ export function DoodlePadModal({
     if (historyRef.current.length > 20) historyRef.current.shift()
     drawingRef.current = true
     const pt = getPt(e)
+    lastPtRef.current = pt
     ctx.beginPath()
     ctx.moveTo(pt.x, pt.y)
     ctx.lineCap = 'round'
@@ -316,14 +437,31 @@ export function DoodlePadModal({
 
   const move = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!drawingRef.current) return
-    const ctx = canvasRef.current?.getContext('2d')
-    if (!ctx) return
+    const c = canvasRef.current
+    const ctx = c?.getContext('2d')
+    if (!c || !ctx) return
     const pt = getPt(e)
+    const prev = lastPtRef.current || pt
     ctx.lineTo(pt.x, pt.y)
     ctx.stroke()
+    if (liveMode && onLiveStroke) {
+      onLiveStroke({
+        action: 'seg',
+        x0: prev.x / c.width,
+        y0: prev.y / c.height,
+        x1: pt.x / c.width,
+        y1: pt.y / c.height,
+        color,
+        size,
+      })
+    }
+    lastPtRef.current = pt
   }
 
-  const up = () => { drawingRef.current = false }
+  const up = () => {
+    drawingRef.current = false
+    lastPtRef.current = null
+  }
 
   const undo = () => {
     const c = canvasRef.current
@@ -339,6 +477,7 @@ export function DoodlePadModal({
     historyRef.current.push(ctx.getImageData(0, 0, c.width, c.height))
     ctx.fillStyle = '#14151e'
     ctx.fillRect(0, 0, c.width, c.height)
+    if (liveMode && onLiveStroke) onLiveStroke({ action: 'clear' })
   }
 
   const send = () => {
@@ -362,7 +501,12 @@ export function DoodlePadModal({
       <div className="gallery-panel doodle-panel">
         <div className="settings-header">
           <h2>Draw a Doodle</h2>
-          <button className="close-button" aria-label="Close doodle pad" onClick={onClose}><X size={18} /></button>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <button type="button" className={`secondary-button${liveMode ? ' active-live' : ''}`} style={{ height: 30, fontSize: 11.5 }} onClick={() => setLiveMode(v => !v)}>
+              {liveMode ? '● Live Sync' : 'Local only'}
+            </button>
+            <button className="close-button" aria-label="Close doodle pad" onClick={onClose}><X size={18} /></button>
+          </div>
         </div>
         <div className="settings-content">
           <canvas
@@ -394,6 +538,17 @@ export function DoodlePadModal({
     </div>
   )
 }
+
+export const TRIVIA_QUESTIONS = [
+  'Who usually texts "good morning" first?',
+  'Who takes longer to pick a movie to watch?',
+  'What is my #1 comfort food when I am tired?',
+  'Who is more likely to get lost even with Google Maps?',
+  'Which one of us is the bigger night owl?',
+  'What color do I wear the most?',
+  'Who gets hangry faster?',
+  'What is our favorite thing to laugh about together?',
+]
 
 export const WOULD_YOU_RATHER_PROMPTS = [
   'Would you rather take a spontaneous midnight drive or stay in watching movies?',
@@ -522,7 +677,8 @@ export function MiniGamesModal({
   onSendPrompt: (text: string) => void
   onClose: () => void
 }) {
-  const [tab, setTab] = useState<'ttt' | 'c4' | 'rps' | 'memory' | 'prompts'>('ttt')
+  const [tab, setTab] = useState<'ttt' | 'c4' | 'rps' | 'memory' | 'trivia' | 'prompts'>('ttt')
+  const [triviaIdx, setTriviaIdx] = useState(0)
   const winner = getWinner(game.board)
   const myMark = myId === 'Admin' ? 'X' : 'O'
   const canPlay = !winner && game.turn === myId
@@ -534,6 +690,12 @@ export function MiniGamesModal({
   const memDone = memory.matched.length === memory.deck.length
   const prompt = WOULD_YOU_RATHER_PROMPTS[promptIdx % WOULD_YOU_RATHER_PROMPTS.length]
   const nameOf = (id: 'Admin' | 'Penguin') => id === myId ? myName : partnerName
+
+  useEffect(() => {
+    if ((winner && winner !== 'draw') || (c4Winner && c4Winner !== 'draw') || (rps.roundWinner && rps.roundWinner !== 'draw')) {
+      triggerConfetti()
+    }
+  }, [winner, c4Winner, rps.roundWinner])
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Mini Games" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
@@ -547,6 +709,7 @@ export function MiniGamesModal({
           <button type="button" className={tab === 'c4' ? 'active' : ''} onClick={() => setTab('c4')}>Connect 4</button>
           <button type="button" className={tab === 'rps' ? 'active' : ''} onClick={() => setTab('rps')}>RPS</button>
           <button type="button" className={tab === 'memory' ? 'active' : ''} onClick={() => setTab('memory')}>Memory</button>
+          <button type="button" className={tab === 'trivia' ? 'active' : ''} onClick={() => setTab('trivia')}>Trivia</button>
           <button type="button" className={tab === 'prompts' ? 'active' : ''} onClick={() => setTab('prompts')}>Prompts</button>
         </div>
 
@@ -679,6 +842,17 @@ export function MiniGamesModal({
               </div>
               <button type="button" className="secondary-button" onClick={onMemoryReset}><RefreshCw size={14} /> Shuffle new board</button>
             </>
+          )}
+
+          {tab === 'trivia' && (
+            <div className="prompt-card">
+              <label>Couple Trivia</label>
+              <p>{TRIVIA_QUESTIONS[triviaIdx % TRIVIA_QUESTIONS.length]}</p>
+              <div className="prompt-actions">
+                <button type="button" className="secondary-button" onClick={() => setTriviaIdx(i => (i + 1) % TRIVIA_QUESTIONS.length)}><Shuffle size={14} /> Next question</button>
+                <button type="button" className="primary-button compact-button" onClick={() => { onSendPrompt(`🎯 Trivia: ${TRIVIA_QUESTIONS[triviaIdx % TRIVIA_QUESTIONS.length]}`); onClose() }}><Send size={14} /> Ask in chat</button>
+              </div>
+            </div>
           )}
 
           {tab === 'prompts' && (

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pengiverse-shell-v6'
+const CACHE_NAME = 'pengiverse-shell-v7'
 const APP_SHELL = [
   '/PengiVerse/',
   '/PengiVerse/index.html',

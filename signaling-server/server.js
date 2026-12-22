@@ -97,6 +97,8 @@ const defaultProfile = id => ({
   passwordHash: null,
   passwordChangedAt: 0,
   updatedAt: 0,
+  lastSeenAt: 0,
+  timezone: '',
   preferences: { accent: 'indigo', wallpaper: 'aurora' },
   mood: { emoji: '🟢', label: 'Available', updatedAt: 0 },
 })
@@ -153,8 +155,21 @@ const sanitizeScorePair = raw => ({
   Penguin: Math.max(0, Math.min(99999, Number(raw?.Penguin) || 0)),
 })
 
+const sanitizePlaylist = raw => {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(item => item && typeof item.id === 'string' && typeof item.url === 'string' && /^https?:\/\//i.test(item.url.trim()))
+    .slice(0, 100)
+    .map(item => ({
+      id: item.id.slice(0, 64),
+      title: String(item.title || 'Track').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) || 'Track',
+      url: item.url.trim().slice(0, 500),
+      addedBy: item.addedBy === 'Admin' ? 'Admin' : 'Penguin',
+    }))
+}
+
 const sanitizeSpace = raw => {
-  if (!raw || typeof raw !== 'object') return { notes: '', dates: [], scores: defaultScores() }
+  if (!raw || typeof raw !== 'object') return { notes: '', dates: [], scores: defaultScores(), playlist: [] }
   const notes = typeof raw.notes === 'string' ? raw.notes.slice(0, 10000) : ''
   const dates = Array.isArray(raw.dates)
     ? raw.dates
@@ -174,7 +189,8 @@ const sanitizeSpace = raw => {
     rps: sanitizeScorePair(rawScores.rps),
     memory: sanitizeScorePair(rawScores.memory),
   }
-  return { notes, dates, scores }
+  const playlist = sanitizePlaylist(raw.playlist)
+  return { notes, dates, scores, playlist }
 }
 
 const applyStoredProfiles = raw => {
@@ -200,6 +216,12 @@ const applyStoredProfiles = raw => {
     const mood = sanitizeMood(entry.mood)
     if (mood) {
       profiles[id].mood = mood
+    }
+    if (typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt)) {
+      profiles[id].lastSeenAt = entry.lastSeenAt
+    }
+    if (typeof entry.timezone === 'string' && entry.timezone.length <= 64) {
+      profiles[id].timezone = entry.timezone
     }
   }
   if (raw._settings && typeof raw._settings === 'object') {
@@ -265,6 +287,8 @@ const publicProfiles = () => ({
     role: accounts.Admin.role,
     preferences: profiles.Admin.preferences,
     mood: profiles.Admin.mood || { emoji: '🟢', label: 'Available', updatedAt: 0 },
+    lastSeenAt: profiles.Admin.lastSeenAt || 0,
+    timezone: profiles.Admin.timezone || '',
   },
   Penguin: {
     id: 'Penguin',
@@ -272,6 +296,8 @@ const publicProfiles = () => ({
     role: accounts.Penguin.role,
     preferences: profiles.Penguin.preferences,
     mood: profiles.Penguin.mood || { emoji: '🟢', label: 'Available', updatedAt: 0 },
+    lastSeenAt: profiles.Penguin.lastSeenAt || 0,
+    timezone: profiles.Penguin.timezone || '',
   },
 })
 
@@ -543,6 +569,7 @@ const server = http.createServer(async (req, res) => {
         notes: Object.prototype.hasOwnProperty.call(body, 'notes') ? body.notes : profiles._space.notes,
         dates: Object.prototype.hasOwnProperty.call(body, 'dates') ? body.dates : profiles._space.dates,
         scores: Object.prototype.hasOwnProperty.call(body, 'scores') ? body.scores : profiles._space.scores,
+        playlist: Object.prototype.hasOwnProperty.call(body, 'playlist') ? body.playlist : profiles._space.playlist,
       })
       try {
         if (drive.isEnabled()) await drive.saveProfiles(profiles)
@@ -883,6 +910,11 @@ wss.on('connection', socket => {
       if (user && users.get(user) === socket) users.delete(user)
       user = accountId
       users.set(user, socket)
+      profiles[user].lastSeenAt = Date.now()
+      if (typeof message.timezone === 'string' && message.timezone.length <= 64) {
+        profiles[user].timezone = message.timezone
+      }
+      saveLocalProfiles()
       const token = createSessionToken(user, account.role)
       send(socket, {
         type: 'registered',
@@ -922,7 +954,9 @@ wss.on('connection', socket => {
     if (message.type === 'logout') {
       if (user && users.get(user) === socket) {
         users.delete(user)
-        send(users.get(partnerOf(user)), { type: 'presence', user, online: false })
+        profiles[user].lastSeenAt = Date.now()
+        saveLocalProfiles()
+        send(users.get(partnerOf(user)), { type: 'presence', user, online: false, profiles: publicProfiles() })
       }
       user = null
       socket.close(1000, 'Logged out')
@@ -1021,9 +1055,17 @@ wss.on('connection', socket => {
       return
     }
 
-    if (message.type === 'watch_sync' || message.type === 'game_event') {
+    if (message.type === 'watch_sync' || message.type === 'game_event' || message.type === 'doodle_stroke' || message.type === 'watch_react') {
       const destination = users.get(partnerOf(user))
       if (destination) send(destination, { ...message, from: user, to: partnerOf(user) })
+      return
+    }
+
+    if (message.type === 'poll_vote') {
+      if (typeof message.id !== 'string' || !message.id || typeof message.optionIndex !== 'number') return
+      const optionIndex = Math.max(0, Math.min(9, Math.floor(message.optionIndex)))
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { type: 'poll_vote', from: user, id: message.id, optionIndex })
       return
     }
 
@@ -1176,7 +1218,9 @@ wss.on('connection', socket => {
     if (!user) return
     if (users.get(user) === socket) {
       users.delete(user)
-      send(users.get(partnerOf(user)), { type: 'presence', user, online: false })
+      profiles[user].lastSeenAt = Date.now()
+      saveLocalProfiles()
+      send(users.get(partnerOf(user)), { type: 'presence', user, online: false, profiles: publicProfiles() })
     }
   })
 
