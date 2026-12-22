@@ -1812,6 +1812,7 @@ function App() {
     downloadingMediaRef.current.clear()
     partnerKeyFingerprintRef.current = ''
     partnerOnlineRef.current = false
+    setPartnerMeta(prev => ({ ...prev, online: false }))
     pendingMessagesRef.current = []
     retriedDecryptIdsRef.current.clear()
     sessionKeyPairRef.current = null
@@ -3733,14 +3734,14 @@ function App() {
             <div>
               <strong>{partnerDisplayName}</strong>
               <p>
-                <span className="online-dot" />
+                <span className={`online-dot${partnerMeta.online && !wsReconnecting ? '' : ' offline'}`} />
                 {wsReconnecting
                   ? 'Reconnecting…'
                   : partnerTyping
                     ? 'typing…'
-                    : !partnerMeta.online && formatLastSeen(partnerMeta.lastSeenAt, partnerMeta.timezone)
-                      ? formatLastSeen(partnerMeta.lastSeenAt, partnerMeta.timezone)
-                      : `${moods[partner]?.emoji || '🟢'} ${moods[partner]?.label || 'Available'}${disappearingMs > 0 ? ` · ${formatDisappearingLabel(disappearingMs)}` : ''}`}
+                    : !partnerMeta.online
+                      ? `Offline${formatLastSeen(partnerMeta.lastSeenAt, partnerMeta.timezone) ? ` · ${formatLastSeen(partnerMeta.lastSeenAt, partnerMeta.timezone)}` : ''}${disappearingMs > 0 ? ` · ${formatDisappearingLabel(disappearingMs)}` : ''}`
+                      : `${moods[partner]?.emoji && moods[partner]?.emoji !== '🟢' ? `${moods[partner].emoji} ` : ''}${moods[partner]?.label && moods[partner]?.label !== 'Available' ? moods[partner].label : 'Online'}${disappearingMs > 0 ? ` · ${formatDisappearingLabel(disappearingMs)}` : ''}`}
               </p>
             </div>
           </div>
