@@ -1,8 +1,10 @@
-const CACHE_NAME = 'pengiverse-shell-v1'
+const CACHE_NAME = 'pengiverse-shell-v2'
 const APP_SHELL = [
   '/PengiVerse/',
   '/PengiVerse/index.html',
-  '/PengiVerse/pengiverse.svg',
+  '/PengiVerse/favicon.png',
+  '/PengiVerse/pengiverse-192.png',
+  '/PengiVerse/pengiverse-logo.png',
   '/PengiVerse/manifest.webmanifest',
 ]
 

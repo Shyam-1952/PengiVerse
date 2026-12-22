@@ -2460,7 +2460,7 @@ function App() {
           {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
         </button>
         <section className="brand-panel">
-          <div className="brand-mark"><LockKeyhole size={30} /></div>
+          <div className="brand-mark"><img src={`${import.meta.env.BASE_URL}pengiverse-logo.png`} alt="PengiVerse" /></div>
           <h1>PengiVerse</h1>
           <p>Just You. Just Me. Just Us.</p>
         </section>
@@ -2487,7 +2487,7 @@ function App() {
   return (
     <main className="app-shell">
       <aside className="sidebar">
-        <div className="brand-mini"><div className="brand-mark small"><LockKeyhole size={19} /></div><strong>Pengi<span>Verse</span></strong></div>
+        <div className="brand-mini"><div className="brand-mark small"><img src={`${import.meta.env.BASE_URL}pengiverse-192.png`} alt="PengiVerse" /></div><strong>Pengi<span>Verse</span></strong></div>
         <div className="profile-card">
           <div className="avatar">{myInitial}</div>
           <div><strong>{myDisplayName}</strong><p><span className="online-dot" /> Available</p></div>

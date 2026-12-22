@@ -117,7 +117,7 @@ export function notifyUser(title: string, body: string, tag = 'pengiverse') {
   try {
     const n = new Notification(title, {
       body: body.slice(0, 120),
-      icon: `${import.meta.env.BASE_URL}pengiverse.svg`,
+      icon: `${import.meta.env.BASE_URL}pengiverse-192.png`,
       tag,
     })
     n.onclick = () => {
