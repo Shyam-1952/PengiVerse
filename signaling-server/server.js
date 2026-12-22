@@ -439,7 +439,7 @@ const setCorsHeaders = (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', origin)
   }
   res.setHeader('Vary', 'Origin')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
   res.setHeader('Access-Control-Max-Age', '86400')
 }
@@ -592,6 +592,47 @@ const server = http.createServer(async (req, res) => {
       persistScheduled()
       dispatchScheduledItem(target)
       sendJson(res, 200, { ok: true, id })
+      return
+    }
+
+    if (req.method === 'PATCH' && pathname.startsWith('/api/scheduled/')) {
+      const id = decodeURIComponent(pathname.slice('/api/scheduled/'.length))
+      const idx = scheduledMessages.findIndex(x => x.id === id && x.from === session.user)
+      if (idx === -1) {
+        sendJson(res, 404, { error: 'Scheduled message not found' })
+        return
+      }
+      let body
+      try {
+        body = JSON.parse((await readRequestBody(req, 64 * 1024)).toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body' })
+        return
+      }
+      const existing = scheduledMessages[idx]
+      const nextSendAt = body.sendAt !== undefined ? Number(body.sendAt) : existing.sendAt
+      if (!Number.isFinite(nextSendAt) || nextSendAt < Date.now() - 5000) {
+        sendJson(res, 400, { error: 'Schedule time must be in the future' })
+        return
+      }
+      if (body.payload && (!body.payload.cipher || !body.payload.iv)) {
+        sendJson(res, 400, { error: 'Invalid encrypted payload' })
+        return
+      }
+      const updated = {
+        ...existing,
+        payload: body.payload || existing.payload,
+        encScheme: body.encScheme || existing.encScheme,
+        sendAt: nextSendAt,
+        updatedAt: Date.now(),
+        ...(typeof body.displayTime === 'string' ? { displayTime: body.displayTime.slice(0, 32) } : {}),
+        ...(typeof body.expiresAt === 'number' && body.expiresAt > 0 ? { expiresAt: body.expiresAt } : {}),
+      }
+      scheduledMessages = scheduledMessages.map((x, i) => i === idx ? updated : x).sort((a, b) => a.sendAt - b.sendAt)
+      persistScheduled()
+      const senderSock = users.get(session.user)
+      if (senderSock) send(senderSock, { type: 'scheduled_updated' })
+      sendJson(res, 200, { ok: true, item: updated })
       return
     }
 

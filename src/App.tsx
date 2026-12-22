@@ -2203,6 +2203,56 @@ function App() {
     }
   }
 
+  const handleUpdateScheduled = async (id: string, text: string, sendAt: number): Promise<boolean> => {
+    if (!user || !apiBaseRef.current || !sessionTokenRef.current) {
+      setScheduledError('Not connected to server yet.')
+      return false
+    }
+    const usePassphrase = Boolean(vaultPassphraseKeyRef.current)
+    const useVault = !usePassphrase && driveEnabledRef.current && Boolean(storageKeyRef.current)
+    const key = usePassphrase ? vaultPassphraseKeyRef.current : useVault ? storageKeyRef.current : keyRef.current
+    const activeEncScheme = usePassphrase ? 'passphrase' : useVault ? 'vault' : 'ecdh'
+    if (!key) {
+      setScheduledError('Encryption key is not ready yet.')
+      return false
+    }
+    setScheduledBusy(true)
+    setScheduledError('')
+    try {
+      const payload = await encryptText(text, key)
+      const displayTime = new Date(sendAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const ttl = disappearingMsRef.current
+      const expiresAt = ttl > 0 ? sendAt + ttl : undefined
+      const res = await fetch(`${apiBaseRef.current}/api/scheduled/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${sessionTokenRef.current}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          payload,
+          encScheme: activeEncScheme,
+          sendAt,
+          displayTime,
+          ...(expiresAt ? { expiresAt } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setScheduledError(data.error || 'Could not update scheduled message.')
+        return false
+      }
+      scheduledTextCacheRef.current.set(id, text)
+      setScheduledItems(prev => prev.map(x => x.id === id ? { ...x, text, sendAt } : x).sort((a, b) => a.sendAt - b.sendAt))
+      return true
+    } catch {
+      setScheduledError('Network error while updating scheduled message.')
+      return false
+    } finally {
+      setScheduledBusy(false)
+    }
+  }
+
   const handleSendScheduledNow = async (id: string) => {
     if (!apiBaseRef.current || !sessionTokenRef.current) return
     try {
@@ -4840,6 +4890,7 @@ function App() {
           busy={scheduledBusy}
           error={scheduledError}
           onSchedule={handleScheduleMessage}
+          onUpdate={handleUpdateScheduled}
           onSendNow={handleSendScheduledNow}
           onDelete={handleDeleteScheduled}
           onClose={() => setShowScheduled(false)}

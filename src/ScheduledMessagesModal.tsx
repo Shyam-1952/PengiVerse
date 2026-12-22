@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { CalendarClock, Clock, Send, Trash2, X } from 'lucide-react'
+import { CalendarClock, Clock, Pencil, Send, Trash2, X } from 'lucide-react'
 
 export type ScheduledItemView = {
   id: string
@@ -39,6 +39,7 @@ export function ScheduledMessagesModal({
   busy,
   error,
   onSchedule,
+  onUpdate,
   onSendNow,
   onDelete,
   onClose,
@@ -49,11 +50,13 @@ export function ScheduledMessagesModal({
   busy: boolean
   error: string
   onSchedule: (text: string, sendAt: number) => Promise<boolean>
+  onUpdate: (id: string, text: string, sendAt: number) => Promise<boolean>
   onSendNow: (id: string) => void
   onDelete: (id: string) => void
   onClose: () => void
 }) {
   const initialDate = new Date(Date.now() + 60_000)
+  const [editingId, setEditingId] = useState<string | null>(null)
   const [text, setText] = useState(initialDraft)
   const [dateStr, setDateStr] = useState(toDateInputValue(initialDate))
   const [hour, setHour] = useState(initialDate.getHours())
@@ -73,6 +76,18 @@ export function ScheduledMessagesModal({
     setMinute(target.getMinutes())
     setSecond(target.getSeconds())
     setLocalError('')
+  }
+
+  const startEdit = (item: ScheduledItemView) => {
+    setEditingId(item.id)
+    setText(item.text)
+    applyPreset(new Date(item.sendAt))
+  }
+
+  const cancelEdit = () => {
+    setEditingId(null)
+    setText('')
+    applyPreset(new Date(Date.now() + 60_000))
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -100,11 +115,13 @@ export function ScheduledMessagesModal({
       return
     }
     setLocalError('')
-    const ok = await onSchedule(clean, target.getTime())
+    const ok = editingId
+      ? await onUpdate(editingId, clean, target.getTime())
+      : await onSchedule(clean, target.getTime())
     if (ok) {
+      setEditingId(null)
       setText('')
-      const nextDefault = new Date(Date.now() + 60_000)
-      applyPreset(nextDefault)
+      applyPreset(new Date(Date.now() + 60_000))
     }
   }
 
@@ -205,9 +222,16 @@ export function ScheduledMessagesModal({
 
             {(localError || error) && <p className="auth-error profile-feedback">{localError || error}</p>}
 
-            <button type="submit" className="primary-button compact-button" disabled={busy || !text.trim()}>
-              <Clock size={14} /> {busy ? 'Scheduling…' : 'Schedule message'}
-            </button>
+            <div className="scheduled-form-actions">
+              {editingId && (
+                <button type="button" className="secondary-button" onClick={cancelEdit}>
+                  Cancel edit
+                </button>
+              )}
+              <button type="submit" className="primary-button compact-button" disabled={busy || !text.trim()}>
+                {editingId ? <><Pencil size={14} /> {busy ? 'Saving…' : 'Save changes'}</> : <><Clock size={14} /> {busy ? 'Scheduling…' : 'Schedule message'}</>}
+              </button>
+            </div>
           </form>
 
           <div className="profile-divider" />
@@ -219,7 +243,7 @@ export function ScheduledMessagesModal({
             ) : (
               <div className="scheduled-list">
                 {sorted.map(item => (
-                  <div key={item.id} className="scheduled-card">
+                  <div key={item.id} className={`scheduled-card${editingId === item.id ? ' editing' : ''}`}>
                     <div className="scheduled-card-copy">
                       <p>{item.text}</p>
                       <div className="scheduled-card-meta">
@@ -231,9 +255,18 @@ export function ScheduledMessagesModal({
                       <button
                         type="button"
                         className="date-del"
+                        title="Edit message or time"
+                        aria-label="Edit scheduled message"
+                        onClick={() => startEdit(item)}
+                      >
+                        <Pencil size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="date-del"
                         title="Send now"
                         aria-label="Send scheduled message now"
-                        onClick={() => onSendNow(item.id)}
+                        onClick={() => { if (editingId === item.id) cancelEdit(); onSendNow(item.id) }}
                       >
                         <Send size={14} />
                       </button>
@@ -242,7 +275,7 @@ export function ScheduledMessagesModal({
                         className="date-del"
                         title="Cancel & delete"
                         aria-label="Cancel scheduled message"
-                        onClick={() => onDelete(item.id)}
+                        onClick={() => { if (editingId === item.id) cancelEdit(); onDelete(item.id) }}
                       >
                         <Trash2 size={14} />
                       </button>

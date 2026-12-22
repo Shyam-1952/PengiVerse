@@ -2998,6 +2998,12 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
   color:var(--fuv-muted);
 }
 .scheduled-card-actions { display:flex; gap:4px; flex:0 0 auto; }
+.scheduled-card.editing {
+  border-color:var(--fuv-accent);
+  box-shadow:0 0 0 1px color-mix(in srgb, var(--fuv-accent) 45%, transparent);
+}
+.scheduled-form-actions { display:flex; gap:8px; justify-content:flex-end; }
+.scheduled-form-actions .primary-button { flex:1; }
 @media (max-width:520px) {
   .scheduled-datetime-row { grid-template-columns:1fr; }
 }
