@@ -3552,6 +3552,30 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
 .calllog-summary small { font-size: 11px; color: var(--fuv-muted); }
 .calllog-summary strong { font-size: 16px; }
 .calllog-summary strong.missed-accent { color: #f87171; }
+.calllog-summary-split {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+.calllog-summary-split > div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--fuv-border);
+  background: rgba(255, 255, 255, 0.03);
+}
+.calllog-summary-split > div > div { display: grid; gap: 1px; min-width: 0; }
+.calllog-summary-split small { font-size: 10.5px; color: var(--fuv-muted); }
+.calllog-summary-split strong { font-size: 14.5px; }
+.calllog-summary-split .split-in svg { color: #34d399; flex: 0 0 auto; }
+.calllog-summary-split .split-out svg { color: #a5b4fc; flex: 0 0 auto; }
+:root[data-theme='light'] .calllog-summary-split > div {
+  background: #f7f8fc;
+  border-color: rgba(20, 24, 40, 0.11);
+}
+:root[data-theme='light'] .calllog-summary-split .split-out svg { color: var(--fuv-accent); }
 .calllog-filters {
   display: flex;
   gap: 6px;

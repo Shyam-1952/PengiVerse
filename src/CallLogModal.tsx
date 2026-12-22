@@ -69,12 +69,17 @@ export function CallLogModal({
 
   const stats = useMemo(() => {
     let totalSec = 0
+    let incomingSec = 0
+    let outgoingSec = 0
     let missed = 0
     for (const item of logs) {
-      totalSec += item.durationSec || 0
+      const dur = item.durationSec || 0
+      totalSec += dur
+      if (item.caller === myId) outgoingSec += dur
+      else incomingSec += dur
       if (isMissedForMe(item)) missed += 1
     }
-    return { total: logs.length, totalSec, missed }
+    return { total: logs.length, totalSec, incomingSec, outgoingSec, missed }
   }, [logs, myId])
 
   const filtered = useMemo(() => {
@@ -125,6 +130,16 @@ export function CallLogModal({
             <div><small>Total</small><strong>{stats.total}</strong></div>
             <div><small>Talk time</small><strong>{formatDuration(stats.totalSec) || '0s'}</strong></div>
             <div><small>Missed</small><strong className={stats.missed > 0 ? 'missed-accent' : ''}>{stats.missed}</strong></div>
+          </div>
+          <div className="calllog-summary-split">
+            <div className="split-in">
+              <PhoneIncoming size={14} />
+              <div><small>Incoming talk time</small><strong>{formatDuration(stats.incomingSec) || '0s'}</strong></div>
+            </div>
+            <div className="split-out">
+              <PhoneOutgoing size={14} />
+              <div><small>Outgoing talk time</small><strong>{formatDuration(stats.outgoingSec) || '0s'}</strong></div>
+            </div>
           </div>
 
           <div className="calllog-filters" role="tablist" aria-label="Filter call logs">
