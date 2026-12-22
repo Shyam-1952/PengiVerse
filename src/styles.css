@@ -2917,3 +2917,97 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
   color:#0f7a52 !important;
   background:rgba(57,184,133,.12) !important;
 }
+
+/* Scheduled messages */
+.schedule-trigger-btn { position:relative; }
+.schedule-count-badge {
+  position:absolute;
+  top:-4px;
+  right:-4px;
+  min-width:16px;
+  height:16px;
+  padding:0 4px;
+  border-radius:999px;
+  background:var(--fuv-accent);
+  color:#fff;
+  font-size:10px;
+  font-weight:700;
+  line-height:16px;
+  text-align:center;
+  box-shadow:0 2px 6px rgba(0,0,0,.35);
+}
+.scheduled-panel { max-width:560px; }
+.scheduled-form { display:grid; gap:12px; }
+.scheduled-textarea { min-height:76px; }
+.scheduled-datetime-row {
+  display:grid;
+  grid-template-columns:1fr 1.2fr;
+  gap:10px;
+}
+.scheduled-datetime-row input[type="date"],
+.scheduled-hms-row input[type="number"] {
+  height:40px;
+  border:1px solid var(--fuv-border);
+  border-radius:10px;
+  padding:0 10px;
+  color:var(--fuv-text);
+  background:rgba(255,255,255,.045);
+  width:100%;
+}
+.scheduled-hms-row {
+  display:grid;
+  grid-template-columns:1fr auto 1fr auto 1fr;
+  align-items:center;
+  gap:5px;
+}
+.scheduled-hms-row span { color:var(--fuv-muted); font-weight:700; }
+.scheduled-hms-row input[type="number"] { text-align:center; padding:0 6px; }
+.scheduled-presets { display:flex; flex-wrap:wrap; gap:6px; }
+.scheduled-presets .secondary-button { height:30px; padding:0 10px; font-size:12px; }
+.scheduled-list {
+  display:grid;
+  gap:8px;
+  max-height:260px;
+  overflow-y:auto;
+  padding-right:2px;
+}
+.scheduled-card {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:10px;
+  padding:10px 12px;
+  border:1px solid var(--fuv-border);
+  border-radius:12px;
+  background:rgba(255,255,255,.035);
+}
+.scheduled-card-copy { min-width:0; flex:1; }
+.scheduled-card-copy p {
+  margin:0 0 6px;
+  font-size:13px;
+  line-height:1.38;
+  white-space:pre-wrap;
+  word-break:break-word;
+}
+.scheduled-card-meta {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px;
+  font-size:11px;
+  color:var(--fuv-muted);
+}
+.scheduled-card-actions { display:flex; gap:4px; flex:0 0 auto; }
+@media (max-width:520px) {
+  .scheduled-datetime-row { grid-template-columns:1fr; }
+}
+:root[data-theme='light'] .scheduled-datetime-row input[type="date"],
+:root[data-theme='light'] .scheduled-hms-row input[type="number"] {
+  background:#f7f8fc;
+  border-color:rgba(20,24,40,.14);
+  color:#171923;
+}
+:root[data-theme='light'] .scheduled-card {
+  background:#f7f8fc;
+  border-color:rgba(20,24,40,.1);
+}

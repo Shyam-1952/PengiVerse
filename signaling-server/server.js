@@ -35,6 +35,7 @@ const isAllowedOrigin = origin => {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const LOCAL_PROFILES_PATH = process.env.LOCAL_PROFILES_PATH || path.join(__dirname, 'data', 'profiles.json')
+const LOCAL_SCHEDULED_PATH = process.env.LOCAL_SCHEDULED_PATH || path.join(__dirname, 'data', 'scheduled.json')
 
 const port = Number(process.env.PORT || 8080)
 if (!process.env.ADMIN_PASSWORD || !process.env.PENGUIN_PASSWORD) {
@@ -264,6 +265,32 @@ const saveLocalProfiles = () => {
 
 loadLocalProfiles()
 
+let scheduledMessages = []
+const loadLocalScheduled = () => {
+  try {
+    if (!fs.existsSync(LOCAL_SCHEDULED_PATH)) return
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_SCHEDULED_PATH, 'utf8'))
+    if (Array.isArray(parsed)) scheduledMessages = parsed.filter(item => item && typeof item.id === 'string' && typeof item.sendAt === 'number')
+  } catch (err) {
+    console.warn('Could not read local scheduled cache:', err.message)
+  }
+}
+const saveLocalScheduled = () => {
+  try {
+    fs.mkdirSync(path.dirname(LOCAL_SCHEDULED_PATH), { recursive: true })
+    fs.writeFileSync(LOCAL_SCHEDULED_PATH, JSON.stringify(scheduledMessages), 'utf8')
+  } catch (err) {
+    console.warn('Could not write local scheduled cache:', err.message)
+  }
+}
+const persistScheduled = () => {
+  saveLocalScheduled()
+  if (drive.isEnabled()) {
+    drive.saveScheduledMessages(scheduledMessages).catch(err => console.error('Drive scheduled save failed:', err.message))
+  }
+}
+loadLocalScheduled()
+
 const profilesReady = (async () => {
   if (!drive.isEnabled()) return
   try {
@@ -277,6 +304,21 @@ const profilesReady = (async () => {
     }
   } catch (err) {
     console.warn('Could not load profiles from Google Drive:', err.message)
+  }
+  try {
+    const remoteScheduled = await Promise.race([
+      drive.loadScheduledMessages(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Drive scheduled load timed out')), 8000)),
+    ])
+    if (Array.isArray(remoteScheduled)) {
+      const merged = new Map()
+      for (const item of scheduledMessages) if (item?.id) merged.set(item.id, item)
+      for (const item of remoteScheduled) if (item?.id && typeof item.sendAt === 'number') merged.set(item.id, item)
+      scheduledMessages = Array.from(merged.values()).sort((a, b) => a.sendAt - b.sendAt)
+      saveLocalScheduled()
+    }
+  } catch (err) {
+    console.warn('Could not load scheduled messages from Google Drive:', err.message)
   }
 })()
 
@@ -491,6 +533,78 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/drive/status') {
       sendJson(res, 200, { enabled: drive.isEnabled() })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/scheduled') {
+      const items = scheduledMessages
+        .filter(item => item.from === session.user)
+        .sort((a, b) => a.sendAt - b.sendAt)
+      sendJson(res, 200, { ok: true, items })
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/scheduled') {
+      let body
+      try {
+        body = JSON.parse((await readRequestBody(req, 64 * 1024)).toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body' })
+        return
+      }
+      const sendAt = Number(body.sendAt)
+      if (!body.id || typeof body.id !== 'string' || !body.payload?.cipher || !body.payload?.iv) {
+        sendJson(res, 400, { error: 'Encrypted message payload and id are required' })
+        return
+      }
+      if (!Number.isFinite(sendAt) || sendAt < Date.now() - 5000) {
+        sendJson(res, 400, { error: 'Schedule time must be in the future' })
+        return
+      }
+      const item = {
+        id: String(body.id).slice(0, 128),
+        from: session.user,
+        to: partnerOf(session.user),
+        payload: body.payload,
+        encScheme: body.encScheme || 'ecdh',
+        sendAt,
+        createdAt: Date.now(),
+        ...(typeof body.displayTime === 'string' ? { displayTime: body.displayTime.slice(0, 32) } : {}),
+        ...(body.replyTo && typeof body.replyTo === 'object' ? { replyTo: body.replyTo } : {}),
+        ...(typeof body.expiresAt === 'number' && body.expiresAt > 0 ? { expiresAt: body.expiresAt } : {}),
+      }
+      scheduledMessages = [...scheduledMessages.filter(x => x.id !== item.id), item].sort((a, b) => a.sendAt - b.sendAt)
+      persistScheduled()
+      const senderSock = users.get(session.user)
+      if (senderSock) send(senderSock, { type: 'scheduled_updated' })
+      sendJson(res, 200, { ok: true, item })
+      return
+    }
+
+    if (req.method === 'POST' && pathname.startsWith('/api/scheduled/') && pathname.endsWith('/send-now')) {
+      const id = decodeURIComponent(pathname.slice('/api/scheduled/'.length, -'/send-now'.length))
+      const target = scheduledMessages.find(x => x.id === id && x.from === session.user)
+      if (!target) {
+        sendJson(res, 404, { error: 'Scheduled message not found' })
+        return
+      }
+      scheduledMessages = scheduledMessages.filter(x => x.id !== id)
+      persistScheduled()
+      dispatchScheduledItem(target)
+      sendJson(res, 200, { ok: true, id })
+      return
+    }
+
+    if (req.method === 'DELETE' && pathname.startsWith('/api/scheduled/')) {
+      const id = decodeURIComponent(pathname.slice('/api/scheduled/'.length))
+      const before = scheduledMessages.length
+      scheduledMessages = scheduledMessages.filter(x => !(x.id === id && x.from === session.user))
+      if (scheduledMessages.length !== before) {
+        persistScheduled()
+        const senderSock = users.get(session.user)
+        if (senderSock) send(senderSock, { type: 'scheduled_updated' })
+      }
+      sendJson(res, 200, { ok: true, id, deleted: scheduledMessages.length !== before })
       return
     }
 
@@ -1229,6 +1343,65 @@ wss.on('connection', socket => {
   })
 })
 
+const formatScheduledTime = (ts, timezone) => {
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      ...(timezone ? { timeZone: timezone } : {}),
+    })
+  } catch {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  }
+}
+
+const dispatchScheduledItem = item => {
+  const sentAt = Date.now()
+  const ttlMs = profiles._settings?.disappearingMs || 0
+  const expiresAt = item.expiresAt || (ttlMs > 0 ? sentAt + ttlMs : undefined)
+  const record = {
+    kind: 'text',
+    id: item.id,
+    from: item.from,
+    to: item.to,
+    payload: item.payload,
+    encScheme: item.encScheme || 'ecdh',
+    time: item.displayTime || formatScheduledTime(item.sendAt || sentAt, profiles[item.from]?.timezone),
+    sentAt,
+    scheduledAt: item.sendAt,
+    ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  }
+  if (drive.isEnabled()) {
+    drive.appendMessage(record).catch(err => console.error('Drive scheduled dispatch save failed:', err.message))
+  }
+  const dest = users.get(item.to)
+  if (dest) {
+    send(dest, { type: 'message', ...record })
+  } else {
+    sendPushToUser(item.to, {
+      title: profiles[item.from]?.displayName || item.from,
+      body: 'New scheduled encrypted message',
+      tag: 'pengiverse-msg',
+    }).catch(() => undefined)
+  }
+  const senderSock = users.get(item.from)
+  if (senderSock) {
+    send(senderSock, { type: 'scheduled_sent', ...record })
+  }
+}
+
+const schedulerTimer = setInterval(() => {
+  if (!scheduledMessages.length) return
+  const now = Date.now()
+  const due = scheduledMessages.filter(item => item.sendAt <= now)
+  if (!due.length) return
+  const dueIds = new Set(due.map(item => item.id))
+  scheduledMessages = scheduledMessages.filter(item => !dueIds.has(item.id))
+  persistScheduled()
+  for (const item of due) dispatchScheduledItem(item)
+}, 1000)
+
 const heartbeat = setInterval(() => {
   for (const client of wss.clients) {
     if (client.isAlive === false) {
@@ -1240,7 +1413,10 @@ const heartbeat = setInterval(() => {
   }
 }, 30000)
 
-wss.on('close', () => clearInterval(heartbeat))
+wss.on('close', () => {
+  clearInterval(heartbeat)
+  clearInterval(schedulerTimer)
+})
 
 server.listen(port, '0.0.0.0', () => {
   console.log(`PengiVerse signaling server listening on http/ws://0.0.0.0:${port} (drive=${drive.isEnabled() ? 'enabled' : 'disabled'})`)

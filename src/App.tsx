@@ -56,6 +56,7 @@ import {
   type WallpaperId,
 } from './enhancements'
 import { CallStatsOverlay, ChangelogModal, PollBubbleCard, PollCreateModal, encodePollMessage, parsePollMessage, type CallLiveStats } from './ExtrasModals'
+import { ScheduledMessagesModal, type ScheduledItemView } from './ScheduledMessagesModal'
 import { CallChatDrawer, LockOverlay, MediaGalleryDrawer, type DriveQuota } from './Overlays'
 import { DEFAULT_GAME_SCORES, SpaceDrawer, type AllGameScores, type MemorySummary, type PlaylistItem, type SharedSpace, type StarredSummary } from './SpaceDrawer'
 import {
@@ -359,6 +360,11 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
   const [showEmoji, setShowEmoji] = useState(false)
+  const [showScheduled, setShowScheduled] = useState(false)
+  const [scheduledItems, setScheduledItems] = useState<ScheduledItemView[]>([])
+  const [scheduledBusy, setScheduledBusy] = useState(false)
+  const [scheduledError, setScheduledError] = useState('')
+  const scheduledTextCacheRef = useRef<Map<string, string>>(new Map())
   const [showMediaMenu, setShowMediaMenu] = useState(false)
   const [showMobileMenu, setShowMobileMenu] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
@@ -1024,6 +1030,40 @@ function App() {
       } catch { /* Drive sync unavailable temporarily */ }
     }
 
+    const refreshScheduled = async (apiBase: string, token: string, vaultKey?: CryptoKey | null) => {
+      if (!apiBase || !token) return
+      try {
+        const res = await fetch(`${apiBase}/api/scheduled`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = await res.json() as { items?: any[] }
+        if (!Array.isArray(data.items)) return
+        const decoded: ScheduledItemView[] = []
+        for (const rec of data.items) {
+          if (!rec?.id) continue
+          let text = scheduledTextCacheRef.current.get(rec.id) || ''
+          if (!text && rec.payload?.cipher && rec.payload?.iv) {
+            const decKey = rec.encScheme === 'passphrase'
+              ? vaultPassphraseKeyRef.current
+              : rec.encScheme === 'vault'
+                ? (vaultKey ?? storageKeyRef.current)
+                : keyRef.current
+            if (decKey) {
+              try { text = await decryptText(rec.payload.cipher, rec.payload.iv, decKey) } catch { text = '' }
+            }
+          }
+          decoded.push({
+            id: rec.id,
+            text: text || '(Encrypted scheduled message)',
+            sendAt: Number(rec.sendAt) || Date.now(),
+            createdAt: Number(rec.createdAt) || undefined,
+          })
+        }
+        if (!disposed) setScheduledItems(decoded)
+      } catch { /* ignore temporary network error */ }
+    }
+
     const flushPendingIce = async (peer: RTCPeerConnection) => {
       if (!peer.remoteDescription || pendingIceRef.current.length === 0) return
       const candidates = [...pendingIceRef.current]
@@ -1181,15 +1221,65 @@ function App() {
               storageKeyRef.current = vaultKey
               const activeToken = sessionTokenRef.current || message.token
               const wsUrl = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
-              if (activeToken) hydrateDriveHistory(vaultKey, wsUrl, activeToken).catch(() => undefined)
+              if (activeToken) {
+                hydrateDriveHistory(vaultKey, wsUrl, activeToken).catch(() => undefined)
+                refreshScheduled(signalingHttpBase(wsUrl), activeToken, vaultKey).catch(() => undefined)
+              }
             } catch {
               driveEnabledRef.current = false
               setDriveEnabled(false)
             }
+          } else {
+            const activeToken = sessionTokenRef.current || message.token
+            const wsUrl = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
+            if (activeToken) refreshScheduled(signalingHttpBase(wsUrl), activeToken, null).catch(() => undefined)
           }
           setPassword('')
           await sendKeyExchange(socket, true)
           flushOfflineOutbox(currentSocket).catch(() => undefined)
+        }
+        if (message.type === 'scheduled_updated') {
+          const activeToken = sessionTokenRef.current
+          if (apiBaseRef.current && activeToken) {
+            refreshScheduled(apiBaseRef.current, activeToken, storageKeyRef.current).catch(() => undefined)
+          }
+          return
+        }
+        if (message.type === 'scheduled_sent' && message.id) {
+          const cached = scheduledTextCacheRef.current.get(message.id)
+          scheduledTextCacheRef.current.delete(message.id)
+          setScheduledItems(prev => prev.filter(item => item.id !== message.id))
+          let resolvedText = cached || ''
+          if (!resolvedText && message.payload?.cipher && message.payload?.iv) {
+            const decKey = message.encScheme === 'passphrase'
+              ? vaultPassphraseKeyRef.current
+              : message.encScheme === 'vault'
+                ? storageKeyRef.current
+                : keyRef.current
+            if (decKey) {
+              try { resolvedText = await decryptText(message.payload.cipher, message.payload.iv, decKey) } catch { /* ignore */ }
+            }
+          }
+          if (resolvedText) {
+            const delivered: Message = {
+              id: message.id,
+              sender: message.from,
+              senderId: message.from,
+              text: resolvedText,
+              time: message.time || new Date(message.sentAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              sentAt: message.sentAt ?? Date.now(),
+              encrypted: true,
+              cipher: message.payload?.cipher,
+              iv: message.payload?.iv,
+              status: 'delivered',
+              driveStored: driveEnabledRef.current,
+              ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+              ...(message.expiresAt ? { expiresAt: message.expiresAt } : {}),
+            }
+            setMessages(current => current.some(m => m.id === delivered.id) ? current : [...current, delivered])
+            saveLocalEncrypted(delivered, resolvedText).catch(() => undefined)
+          }
+          return
         }
         if (message.type === 'pong') return
         if (message.type === 'profile_updated') {
@@ -1822,6 +1912,10 @@ function App() {
     setMessages([])
     setDraft('')
     setShowEmoji(false)
+    setShowScheduled(false)
+    setScheduledItems([])
+    setScheduledError('')
+    scheduledTextCacheRef.current.clear()
     setShowMediaMenu(false)
     setIsDraggingFiles(false)
     setPartnerTyping(false)
@@ -2017,6 +2111,122 @@ function App() {
 
   const handleCreatePoll = (question: string, options: string[]) => {
     sendDirectText(encodePollMessage(question, options))
+  }
+
+  const refreshScheduledList = async () => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/scheduled`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      if (!res.ok) return
+      const data = await res.json() as { items?: any[] }
+      if (!Array.isArray(data.items)) return
+      const decoded: ScheduledItemView[] = []
+      for (const rec of data.items) {
+        if (!rec?.id) continue
+        let text = scheduledTextCacheRef.current.get(rec.id) || ''
+        if (!text && rec.payload?.cipher && rec.payload?.iv) {
+          const decKey = rec.encScheme === 'passphrase'
+            ? vaultPassphraseKeyRef.current
+            : rec.encScheme === 'vault'
+              ? storageKeyRef.current
+              : keyRef.current
+          if (decKey) {
+            try { text = await decryptText(rec.payload.cipher, rec.payload.iv, decKey) } catch { text = '' }
+          }
+        }
+        decoded.push({
+          id: rec.id,
+          text: text || '(Encrypted scheduled message)',
+          sendAt: Number(rec.sendAt) || Date.now(),
+          createdAt: Number(rec.createdAt) || undefined,
+        })
+      }
+      setScheduledItems(decoded)
+    } catch { /* ignore */ }
+  }
+
+  const handleScheduleMessage = async (text: string, sendAt: number): Promise<boolean> => {
+    if (!user || !apiBaseRef.current || !sessionTokenRef.current) {
+      setScheduledError('Not connected to server yet.')
+      return false
+    }
+    const usePassphrase = Boolean(vaultPassphraseKeyRef.current)
+    const useVault = !usePassphrase && driveEnabledRef.current && Boolean(storageKeyRef.current)
+    const key = usePassphrase ? vaultPassphraseKeyRef.current : useVault ? storageKeyRef.current : keyRef.current
+    const activeEncScheme = usePassphrase ? 'passphrase' : useVault ? 'vault' : 'ecdh'
+    if (!key) {
+      setScheduledError('Encryption key is not ready yet.')
+      return false
+    }
+    setScheduledBusy(true)
+    setScheduledError('')
+    try {
+      const id = crypto.randomUUID()
+      const payload = await encryptText(text, key)
+      const displayTime = new Date(sendAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const ttl = disappearingMsRef.current
+      const expiresAt = ttl > 0 ? sendAt + ttl : undefined
+      const res = await fetch(`${apiBaseRef.current}/api/scheduled`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionTokenRef.current}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          id,
+          payload,
+          encScheme: activeEncScheme,
+          sendAt,
+          displayTime,
+          ...(expiresAt ? { expiresAt } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setScheduledError(data.error || 'Could not schedule message.')
+        return false
+      }
+      scheduledTextCacheRef.current.set(id, text)
+      setScheduledItems(prev => [...prev.filter(x => x.id !== id), { id, text, sendAt, createdAt: Date.now() }].sort((a, b) => a.sendAt - b.sendAt))
+      if (draft.trim() === text.trim()) {
+        setDraft('')
+        if (composerRef.current) composerRef.current.style.height = '42px'
+      }
+      return true
+    } catch {
+      setScheduledError('Network error while scheduling message.')
+      return false
+    } finally {
+      setScheduledBusy(false)
+    }
+  }
+
+  const handleSendScheduledNow = async (id: string) => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    try {
+      await fetch(`${apiBaseRef.current}/api/scheduled/${encodeURIComponent(id)}/send-now`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+    } catch {
+      setScheduledError('Could not send scheduled message now.')
+    }
+  }
+
+  const handleDeleteScheduled = async (id: string) => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    scheduledTextCacheRef.current.delete(id)
+    setScheduledItems(prev => prev.filter(x => x.id !== id))
+    try {
+      await fetch(`${apiBaseRef.current}/api/scheduled/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+    } catch {
+      setScheduledError('Could not cancel scheduled message.')
+    }
   }
 
   const handlePollVote = (messageId: string, optionIndex: number) => {
@@ -4208,6 +4418,10 @@ function App() {
                 <div className="media-menu-icon"><BarChart3 size={18} /></div>
                 <div><strong>Create a poll</strong><span>Quick decision with live votes</span></div>
               </button>
+              <button type="button" role="menuitem" onClick={() => { setShowMediaMenu(false); setScheduledError(''); setShowScheduled(true); refreshScheduledList() }}>
+                <div className="media-menu-icon"><Clock size={18} /></div>
+                <div><strong>Schedule message</strong><span>Any date, HH:MM:SS, no limit</span></div>
+              </button>
             </div>
           )}
           <input ref={fileInputRef} className="hidden-file-input" type="file" multiple onChange={handleFileInputChange} />
@@ -4237,6 +4451,16 @@ function App() {
             placeholder={editingMessageId ? 'Edit your message…' : 'Write a secure message…'}
             rows={1}
           />
+          <button
+            type="button"
+            aria-label="Schedule message"
+            title="Schedule message (date & HH:MM:SS)"
+            className="attach-button schedule-trigger-btn"
+            onClick={() => { setShowEmoji(false); setShowMediaMenu(false); setScheduledError(''); setShowScheduled(true); refreshScheduledList() }}
+          >
+            <Clock size={17} />
+            {scheduledItems.length > 0 && <span className="schedule-count-badge">{scheduledItems.length}</span>}
+          </button>
           <button aria-label="Send message" title="Send message" className="send-button" onClick={() => { sendMessage(); if (composerRef.current) composerRef.current.style.height = '42px' }} disabled={!draft.trim()}><ArrowUp size={18} /></button>
         </footer>
       </section>
@@ -4606,6 +4830,20 @@ function App() {
 
       {showPollModal && (
         <PollCreateModal onCreate={handleCreatePoll} onClose={() => setShowPollModal(false)} />
+      )}
+
+      {showScheduled && (
+        <ScheduledMessagesModal
+          initialDraft={draft}
+          items={scheduledItems}
+          driveEnabled={driveEnabled}
+          busy={scheduledBusy}
+          error={scheduledError}
+          onSchedule={handleScheduleMessage}
+          onSendNow={handleSendScheduledNow}
+          onDelete={handleDeleteScheduled}
+          onClose={() => setShowScheduled(false)}
+        />
       )}
 
       {showChangelog && (
