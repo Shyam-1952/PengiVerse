@@ -546,7 +546,8 @@ function App() {
   const partnerOnlineRef = useRef(false)
   const pendingMessagesRef = useRef<any[]>([])
   const retriedDecryptIdsRef = useRef<Set<string>>(new Set())
-  const pendingOfferRef = useRef<{ offer: RTCSessionDescriptionInit; mode: 'video' | 'audio' } | null>(null)
+  const pendingOfferRef = useRef<{ callId?: string; offer: RTCSessionDescriptionInit; mode: 'video' | 'audio' } | null>(null)
+  const activeCallIdRef = useRef<string | null>(null)
   const endCallRef = useRef<(notifyPeer?: boolean, nextStatus?: string) => void>(() => undefined)
   const encryptedStore = useRef<Map<string, { cipher: string; iv: string }>>(new Map())
   const endRef = useRef<HTMLDivElement>(null)
@@ -1728,20 +1729,45 @@ function App() {
         }
 
         if (message.type === 'offer') {
+          const incomingCallId = typeof message.callId === 'string' && message.callId ? message.callId : undefined
           if (peerRef.current) {
-            signalingRef.current?.send(JSON.stringify({ type: 'call_busy', to: message.from }))
+            signalingRef.current?.send(JSON.stringify({ type: 'call_busy', to: message.from, callId: incomingCallId }))
             return
           }
           pendingIceRef.current = []
           pendingOfferRef.current = {
+            callId: incomingCallId,
             offer: message.offer,
             mode: message.mode === 'audio' ? 'audio' : 'video',
           }
+          activeCallIdRef.current = incomingCallId ?? null
           setCallStatus('Ringing…')
           setCallMode(message.mode === 'audio' ? 'audio' : 'video')
           setIncomingCall(true)
         }
+        if (message.type === 'call_ringing') {
+          if (typeof message.callId === 'string' && message.callId) {
+            activeCallIdRef.current = message.callId
+          }
+        }
+        if (message.type === 'call_answered_elsewhere') {
+          const targetId = typeof message.callId === 'string' && message.callId ? message.callId : ''
+          const matchesPending = !targetId || targetId === pendingOfferRef.current?.callId
+          const matchesActive = !targetId || targetId === activeCallIdRef.current
+          if (matchesPending || matchesActive) {
+            pendingOfferRef.current = null
+            pendingIceRef.current = []
+            activeCallIdRef.current = null
+            setIncomingCall(false)
+            if (peerRef.current) {
+              endCallRef.current(false, message.reason || 'Answered on another device')
+            } else {
+              setCallStatus(message.reason || 'Answered on another device')
+            }
+          }
+        }
         if (message.type === 'answer' && peerRef.current) {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           try {
             if (peerRef.current.signalingState === 'have-local-offer') {
               await peerRef.current.setRemoteDescription(new RTCSessionDescription(message.answer))
@@ -1752,6 +1778,7 @@ function App() {
           }
         }
         if (message.type === 'ice' && message.candidate) {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           const peer = peerRef.current
           if (peer && peer.remoteDescription) {
             try {
@@ -1762,15 +1789,19 @@ function App() {
           }
         }
         if (message.type === 'call_accept') {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           setCallStatus('Connecting…')
         }
         if (message.type === 'call_busy') {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           endCallRef.current(false, 'Partner is busy')
         }
         if (message.type === 'call_reject') {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           endCallRef.current(false, 'Call declined')
         }
         if (message.type === 'call_upgrade' && peerRef.current && message.offer) {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           try {
             const peer = peerRef.current
             if (message.mode === 'video') setCallMode('video')
@@ -1778,14 +1809,16 @@ function App() {
             const answer = await peer.createAnswer()
             const tunedSdp = enhanceSdpQuality(answer.sdp, callQualityPrefsRef.current)
             await peer.setLocalDescription({ type: answer.type, sdp: tunedSdp })
-            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, answer: { type: answer.type, sdp: tunedSdp } }))
+            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, callId: activeCallIdRef.current ?? undefined, answer: { type: answer.type, sdp: tunedSdp } }))
           } catch {
             setCallStatus('Could not switch call mode')
           }
           return
         }
         if (message.type === 'call_end') {
-          endCallRef.current(false, 'Call ended')
+          const targetId = typeof message.callId === 'string' && message.callId ? message.callId : ''
+          if (targetId && activeCallIdRef.current && targetId !== activeCallIdRef.current && targetId !== pendingOfferRef.current?.callId) return
+          endCallRef.current(false, message.reason || 'Call ended')
         }
       }
 
@@ -1992,6 +2025,7 @@ function App() {
     retriedDecryptIdsRef.current.clear()
     sessionKeyPairRef.current = null
     pendingOfferRef.current = null
+    activeCallIdRef.current = null
     pendingIceRef.current = []
     oldSocket?.close()
     setMessages([])
@@ -3462,6 +3496,8 @@ function App() {
 
     const pendingOfferEntry = pendingOfferRef.current
     const effectiveMode = pendingOfferEntry ? pendingOfferEntry.mode : mode
+    const callId = pendingOfferEntry?.callId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `call_${Date.now()}_${Math.random().toString(36).slice(2)}`)
+    activeCallIdRef.current = callId
     const partnerName = partnerOfUser(currentUser.username)
 
     setCallMode(effectiveMode)
@@ -3556,6 +3592,7 @@ function App() {
           signalingRef.current.send(JSON.stringify({
             type: 'ice',
             to: partnerName,
+            callId: activeCallIdRef.current ?? callId,
             candidate: event.candidate.toJSON(),
           }))
         }
@@ -3577,6 +3614,7 @@ function App() {
         signalingRef.current?.send(JSON.stringify({
           type: 'answer',
           to: partnerName,
+          callId,
           answer: { type: answer.type, sdp: tunedSdp },
         }))
       } else {
@@ -3587,6 +3625,7 @@ function App() {
         signalingRef.current?.send(JSON.stringify({
           type: 'offer',
           to: partnerName,
+          callId,
           offer: { type: offer.type, sdp: tunedSdp },
           mode: effectiveMode,
         }))
@@ -3680,8 +3719,9 @@ function App() {
       setRecordingDuration(0)
     }
     const activeUser = userRef.current
+    const endingCallId = activeCallIdRef.current ?? pendingOfferRef.current?.callId ?? undefined
     if (notifyPeer && signalingRef.current?.readyState === WebSocket.OPEN && activeUser) {
-      signalingRef.current.send(JSON.stringify({ type: 'call_end', to: partnerOfUser(activeUser.username) }))
+      signalingRef.current.send(JSON.stringify({ type: 'call_end', to: partnerOfUser(activeUser.username), callId: endingCallId }))
     }
     voiceEnhancerRef.current?.dispose()
     voiceEnhancerRef.current = null
@@ -3694,6 +3734,7 @@ function App() {
     streamRef.current = null
     remoteStreamRef.current = null
     pendingOfferRef.current = null
+    activeCallIdRef.current = null
     pendingIceRef.current = []
     lastBytesRef.current = { bytes: 0, ts: 0 }
     lastAudioBytesRef.current = { bytes: 0, ts: 0 }
@@ -3754,6 +3795,7 @@ function App() {
       signalingRef.current?.send(JSON.stringify({
         type: 'call_upgrade',
         to: partnerOfUser(user.username),
+        callId: activeCallIdRef.current ?? undefined,
         mode: 'video',
         offer: { type: offer.type, sdp: tunedSdp },
       }))
@@ -4500,8 +4542,8 @@ function App() {
             <div className="incoming-copy"><strong>{partnerDisplayName}</strong><p>Incoming {callMode} call</p></div>
             <div className="incoming-actions">
               <button className="mute-ring" aria-label={ringtoneMuted ? 'Unmute ringtone' : 'Mute ringtone'} title={ringtoneMuted ? 'Unmute ringtone' : 'Mute ringtone'} onClick={() => setRingtoneMuted(v => !v)}>{ringtoneMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
-              <button className="decline-call" aria-label="Reject call" title="Reject call" onClick={() => { if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_reject', to: partner })); pendingOfferRef.current = null; pendingIceRef.current = []; setIncomingCall(false); setCallStatus('Call ended') }}><PhoneOff size={18} /></button>
-              <button className="accept-call" aria-label="Accept call" title="Accept call" onClick={() => { setIncomingCall(false); setCallStatus('Connecting…'); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_accept', to: partner })); startCall(pendingOfferRef.current?.mode ?? callMode) }}><Phone size={18} /></button>
+              <button className="decline-call" aria-label="Reject call" title="Reject call" onClick={() => { const cid = pendingOfferRef.current?.callId ?? activeCallIdRef.current ?? undefined; if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_reject', to: partner, callId: cid })); pendingOfferRef.current = null; activeCallIdRef.current = null; pendingIceRef.current = []; setIncomingCall(false); setCallStatus('Call ended') }}><PhoneOff size={18} /></button>
+              <button className="accept-call" aria-label="Accept call" title="Accept call" onClick={() => { const cid = pendingOfferRef.current?.callId ?? activeCallIdRef.current ?? undefined; setIncomingCall(false); setCallStatus('Connecting…'); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_accept', to: partner, callId: cid })); startCall(pendingOfferRef.current?.mode ?? callMode) }}><Phone size={18} /></button>
             </div>
           </div>
         )}

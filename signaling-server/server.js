@@ -59,7 +59,129 @@ const accounts = {
   Penguin: { password: process.env.PENGUIN_PASSWORD, role: 'Standard User' },
 }
 const ACCOUNT_IDS = ['Admin', 'Penguin']
+// Multi-device session map: username -> Set<WebSocket>
 const users = new Map()
+// Active call pairings keyed by callId for "first-answer device wins"
+const activeCalls = new Map()
+
+const getSockets = username => users.get(username) || new Set()
+const isUserOnline = username => {
+  const set = users.get(username)
+  if (!set) return false
+  for (const s of set) {
+    if (s.readyState === 1) return true
+  }
+  return false
+}
+const addUserSocket = (username, socket) => {
+  if (!users.has(username)) users.set(username, new Set())
+  users.get(username).add(socket)
+}
+const removeUserSocket = (username, socket) => {
+  const set = users.get(username)
+  if (!set) return false
+  const removed = set.delete(socket)
+  if (set.size === 0) users.delete(username)
+  return removed
+}
+const sendToUser = (username, payload, excludeSocket = null) => {
+  const set = users.get(username)
+  if (!set) return 0
+  let count = 0
+  for (const s of set) {
+    if (s !== excludeSocket && s.readyState === 1) {
+      send(s, payload)
+      count += 1
+    }
+  }
+  return count
+}
+const broadcastAll = payload => {
+  for (const set of users.values()) {
+    for (const s of set) send(s, payload)
+  }
+}
+const pruneDeadCalls = () => {
+  const now = Date.now()
+  for (const [callId, call] of activeCalls.entries()) {
+    if (call.callerSocket?.readyState !== 1) {
+      if (call.calleeSocket?.readyState === 1) send(call.calleeSocket, { type: 'call_end', from: call.callerUser, callId, reason: 'Caller disconnected' })
+      for (const s of call.ringingSockets) {
+        if (s.readyState === 1) send(s, { type: 'call_end', from: call.callerUser, callId, reason: 'Caller disconnected' })
+      }
+      activeCalls.delete(callId)
+      continue
+    }
+    if (call.state === 'answered' && call.calleeSocket?.readyState !== 1) {
+      send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'Partner disconnected' })
+      activeCalls.delete(callId)
+      continue
+    }
+    if (call.state === 'ringing') {
+      for (const s of [...call.ringingSockets]) {
+        if (s.readyState !== 1) call.ringingSockets.delete(s)
+      }
+      if (now - call.createdAt > 90_000) {
+        send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'No answer' })
+        for (const s of call.ringingSockets) {
+          send(s, { type: 'call_end', from: call.callerUser, callId, reason: 'Missed call' })
+        }
+        activeCalls.delete(callId)
+      } else if (call.ringingSockets.size === 0 && !isUserOnline(call.calleeUser)) {
+        send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'Recipient went offline' })
+        activeCalls.delete(callId)
+      }
+    }
+  }
+}
+const findCallForSocket = (callId, socket, user) => {
+  if (callId && activeCalls.has(callId)) {
+    const c = activeCalls.get(callId)
+    if (c.callerUser === user || c.calleeUser === user) return c
+  }
+  const calls = [...activeCalls.values()].reverse()
+  for (const c of calls) {
+    if (c.callerSocket === socket || c.calleeSocket === socket || c.ringingSockets.has(socket)) return c
+  }
+  for (const c of calls) {
+    if (c.callerUser === user || c.calleeUser === user) return c
+  }
+  return null
+}
+const hasAnsweredCallForUser = username => {
+  pruneDeadCalls()
+  for (const c of activeCalls.values()) {
+    if (c.state === 'answered' && (c.callerUser === username || c.calleeUser === username)) return true
+  }
+  return false
+}
+const cleanupSocketFromCalls = (socket, user) => {
+  for (const [callId, call] of [...activeCalls.entries()]) {
+    if (call.callerSocket === socket) {
+      activeCalls.delete(callId)
+      if (call.calleeSocket?.readyState === 1) {
+        send(call.calleeSocket, { type: 'call_end', from: call.callerUser, callId, reason: 'Caller disconnected' })
+      } else {
+        for (const s of call.ringingSockets) {
+          if (s.readyState === 1) send(s, { type: 'call_end', from: call.callerUser, callId, reason: 'Caller disconnected' })
+        }
+      }
+    } else if (call.calleeSocket === socket) {
+      activeCalls.delete(callId)
+      if (call.callerSocket?.readyState === 1) {
+        send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'Partner disconnected' })
+      }
+    } else if (call.ringingSockets.has(socket)) {
+      call.ringingSockets.delete(socket)
+      if (call.state === 'ringing' && call.ringingSockets.size === 0 && !isUserOnline(call.calleeUser)) {
+        activeCalls.delete(callId)
+        if (call.callerSocket?.readyState === 1) {
+          send(call.callerSocket, { type: 'call_end', from: user, callId, reason: 'Recipient went offline' })
+        }
+      }
+    }
+  }
+}
 
 const hashPassword = plain => {
   const salt = crypto.randomBytes(16)
@@ -351,13 +473,11 @@ const publicSettings = () => ({
 })
 
 const broadcastSettings = () => {
-  const payload = { type: 'settings_updated', settings: publicSettings() }
-  for (const sock of users.values()) send(sock, payload)
+  broadcastAll({ type: 'settings_updated', settings: publicSettings() })
 }
 
 const broadcastSpace = () => {
-  const payload = { type: 'space_updated', space: profiles._space }
-  for (const sock of users.values()) send(sock, payload)
+  broadcastAll({ type: 'space_updated', space: profiles._space })
 }
 
 const sendPushToUser = async (targetUser, payload) => {
@@ -403,8 +523,7 @@ const verifyAccountPassword = (accountId, plain) => {
 }
 
 const broadcastProfiles = () => {
-  const payload = { type: 'profile_updated', profiles: publicProfiles() }
-  for (const sock of users.values()) send(sock, payload)
+  broadcastAll({ type: 'profile_updated', profiles: publicProfiles() })
 }
 
 const createSessionToken = (username, role) => {
@@ -571,8 +690,7 @@ const server = http.createServer(async (req, res) => {
           totalSize: tempFile.totalSize,
           uploader: session.user,
         })
-        const payload = { type: 'watch_library_updated' }
-        for (const sock of users.values()) send(sock, payload)
+        broadcastAll({ type: 'watch_library_updated' })
         sendJson(res, 200, { ok: true, video })
       } catch (err) {
         sendJson(res, err.statusCode || 502, { error: err.message || 'Failed to upload video to Watch_Together' })
@@ -645,8 +763,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 403, { error: 'File is not in Watch_Together folder' })
           return
         }
-        const payload = { type: 'watch_library_updated' }
-        for (const sock of users.values()) send(sock, payload)
+        broadcastAll({ type: 'watch_library_updated' })
         sendJson(res, 200, { ok: true, id: fileId, ...result })
       } catch (err) {
         sendJson(res, 502, { error: err.message || 'Failed to delete Watch_Together video' })
@@ -693,8 +810,7 @@ const server = http.createServer(async (req, res) => {
       }
       scheduledMessages = [...scheduledMessages.filter(x => x.id !== item.id), item].sort((a, b) => a.sendAt - b.sendAt)
       persistScheduled()
-      const senderSock = users.get(session.user)
-      if (senderSock) send(senderSock, { type: 'scheduled_updated' })
+      sendToUser(session.user, { type: 'scheduled_updated' })
       sendJson(res, 200, { ok: true, item })
       return
     }
@@ -748,8 +864,7 @@ const server = http.createServer(async (req, res) => {
       }
       scheduledMessages = scheduledMessages.map((x, i) => i === idx ? updated : x).sort((a, b) => a.sendAt - b.sendAt)
       persistScheduled()
-      const senderSock = users.get(session.user)
-      if (senderSock) send(senderSock, { type: 'scheduled_updated' })
+      sendToUser(session.user, { type: 'scheduled_updated' })
       sendJson(res, 200, { ok: true, item: updated })
       return
     }
@@ -760,8 +875,7 @@ const server = http.createServer(async (req, res) => {
       scheduledMessages = scheduledMessages.filter(x => !(x.id === id && x.from === session.user))
       if (scheduledMessages.length !== before) {
         persistScheduled()
-        const senderSock = users.get(session.user)
-        if (senderSock) send(senderSock, { type: 'scheduled_updated' })
+        sendToUser(session.user, { type: 'scheduled_updated' })
       }
       sendJson(res, 200, { ok: true, id, deleted: scheduledMessages.length !== before })
       return
@@ -1106,8 +1220,8 @@ const server = http.createServer(async (req, res) => {
         try {
           const result = await drive.deleteMedia(mediaId)
           drive.mutateMessage(mediaId, item => ({ ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() })).catch(() => undefined)
-          const partnerSocket = users.get(partnerOf(session.user))
-          if (partnerSocket) send(partnerSocket, { type: 'message_delete', from: session.user, id: mediaId })
+          sendToUser(partnerOf(session.user), { type: 'message_delete', from: session.user, id: mediaId })
+          sendToUser(session.user, { type: 'message_delete', from: session.user, id: mediaId })
           sendJson(res, 200, { ok: true, id: mediaId, ...result })
         } catch (err) {
           sendJson(res, 502, { error: err.message || 'Failed to delete media from Drive' })
@@ -1152,6 +1266,7 @@ const partnerOf = username => username === 'Admin' ? 'Penguin' : 'Admin'
 
 wss.on('connection', socket => {
   let user = null
+  socket.socketId = crypto.randomUUID()
 
   socket.on('message', async raw => {
     let message
@@ -1180,9 +1295,13 @@ wss.on('connection', socket => {
         socket.close(4001, 'Unauthorized')
         return
       }
-      if (user && users.get(user) === socket) users.delete(user)
+      if (user && user !== accountId) {
+        removeUserSocket(user, socket)
+        cleanupSocketFromCalls(socket, user)
+      }
       user = accountId
-      users.set(user, socket)
+      const wasOnline = isUserOnline(user)
+      addUserSocket(user, socket)
       profiles[user].lastSeenAt = Date.now()
       if (typeof message.timezone === 'string' && message.timezone.length <= 64) {
         profiles[user].timezone = message.timezone
@@ -1192,6 +1311,7 @@ wss.on('connection', socket => {
       send(socket, {
         type: 'registered',
         user,
+        socketId: socket.socketId,
         displayName: profiles[user].displayName,
         preferences: profiles[user].preferences,
         settings: publicSettings(),
@@ -1204,30 +1324,38 @@ wss.on('connection', socket => {
         profilePersistence: drive.isEnabled() ? 'drive' : 'session',
         ...(drive.isEnabled() ? { storageKey: storageKeyBase64 } : {}),
       })
+      const partner = partnerOf(user)
       send(socket, {
         type: 'presence',
-        user: partnerOf(user),
-        displayName: profiles[partnerOf(user)].displayName,
+        user: partner,
+        displayName: profiles[partner].displayName,
         profiles: publicProfiles(),
-        online: users.has(partnerOf(user)),
+        online: isUserOnline(partner),
       })
-      const partnerSocket = users.get(partnerOf(user))
-      if (partnerSocket) {
-        send(partnerSocket, {
-          type: 'presence',
-          user,
-          displayName: profiles[user].displayName,
-          profiles: publicProfiles(),
-          online: true,
-        })
+      sendToUser(partner, {
+        type: 'presence',
+        user,
+        displayName: profiles[user].displayName,
+        profiles: publicProfiles(),
+        online: true,
+      })
+      // If a call for this user is already ringing on another device, ring this newly connected device too!
+      pruneDeadCalls()
+      for (const call of activeCalls.values()) {
+        if (call.state === 'ringing' && call.calleeUser === user && call.offerPayload) {
+          call.ringingSockets.add(socket)
+          send(socket, call.offerPayload)
+          for (const iceMsg of call.earlyIce) {
+            send(socket, iceMsg)
+          }
+        }
       }
-      if (drive.isEnabled()) {
+      if (!wasOnline && drive.isEnabled()) {
         const deliveredAt = Date.now()
         drive.markMessagesDeliveredForUser(user, deliveredAt)
           .then(deliveredIds => {
             if (deliveredIds.length > 0) {
-              const notify = users.get(partnerOf(user))
-              if (notify) send(notify, { type: 'delivered_receipt', from: user, messageIds: deliveredIds, deliveredAt })
+              sendToUser(partner, { type: 'delivered_receipt', from: user, messageIds: deliveredIds, deliveredAt })
             }
           })
           .catch(() => undefined)
@@ -1236,11 +1364,14 @@ wss.on('connection', socket => {
     }
 
     if (message.type === 'logout') {
-      if (user && users.get(user) === socket) {
-        users.delete(user)
+      if (user) {
+        removeUserSocket(user, socket)
+        cleanupSocketFromCalls(socket, user)
         profiles[user].lastSeenAt = Date.now()
         saveLocalProfiles()
-        send(users.get(partnerOf(user)), { type: 'presence', user, online: false, profiles: publicProfiles() })
+        if (!isUserOnline(user)) {
+          sendToUser(partnerOf(user), { type: 'presence', user, online: false, profiles: publicProfiles() })
+        }
       }
       user = null
       socket.close(1000, 'Logged out')
@@ -1275,16 +1406,16 @@ wss.on('connection', socket => {
         ...(message.replyTo && typeof message.replyTo === 'object' ? { replyTo: message.replyTo } : {}),
         ...(expiresAt ? { expiresAt } : {}),
       }
-      const destination = users.get(partnerOf(user))
-      const deliveredAt = destination ? Date.now() : undefined
+      const partnerOnline = isUserOnline(partnerOf(user))
+      const deliveredAt = partnerOnline ? Date.now() : undefined
       if (deliveredAt) record.deliveredAt = deliveredAt
       if (drive.isEnabled()) {
         drive.appendMessage(record).catch(err => {
           console.error('Drive message save failed:', err.message)
-          if (!destination) send(socket, { type: 'delivery_error', id: message.id, error: 'Recipient is offline and Drive save failed' })
+          if (!partnerOnline) send(socket, { type: 'delivery_error', id: message.id, error: 'Recipient is offline and Drive save failed' })
         })
       }
-      if (!destination) {
+      if (!partnerOnline) {
         sendPushToUser(partnerOf(user), {
           title: profiles[user].displayName || user,
           body: 'New encrypted message',
@@ -1297,7 +1428,7 @@ wss.on('connection', socket => {
         }
         return
       }
-      send(destination, { type: 'message', ...record })
+      sendToUser(partnerOf(user), { type: 'message', ...record })
       send(socket, { type: 'delivery', id: message.id, status: 'delivered', deliveredAt })
       return
     }
@@ -1324,19 +1455,19 @@ wss.on('connection', socket => {
         ...(message.replyTo && typeof message.replyTo === 'object' ? { replyTo: message.replyTo } : {}),
         ...(expiresAt ? { expiresAt } : {}),
       }
-      const destination = users.get(partnerOf(user))
-      const deliveredAt = destination ? Date.now() : undefined
+      const partnerOnline = isUserOnline(partnerOf(user))
+      const deliveredAt = partnerOnline ? Date.now() : undefined
       if (deliveredAt) record.deliveredAt = deliveredAt
       if (drive.isEnabled()) {
         drive.appendMessage(record).catch(err => console.error('Drive media record save failed:', err.message))
       }
-      if (destination) {
-        send(destination, { type: 'drive_file', ...record })
+      if (partnerOnline) {
+        sendToUser(partnerOf(user), { type: 'drive_file', ...record })
       }
       send(socket, {
         type: 'file_ack',
         id: message.id,
-        status: destination ? 'delivered' : 'sent',
+        status: partnerOnline ? 'delivered' : 'sent',
         ...(deliveredAt ? { deliveredAt } : {}),
         stored: drive.isEnabled(),
       })
@@ -1344,22 +1475,19 @@ wss.on('connection', socket => {
     }
 
     if (message.type === 'typing') {
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { type: 'typing', from: user, active: Boolean(message.active) })
+      sendToUser(partnerOf(user), { type: 'typing', from: user, active: Boolean(message.active) })
       return
     }
 
     if (message.type === 'watch_sync' || message.type === 'game_event' || message.type === 'doodle_stroke' || message.type === 'watch_react') {
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { ...message, from: user, to: partnerOf(user) })
+      sendToUser(partnerOf(user), { ...message, from: user, to: partnerOf(user) })
       return
     }
 
     if (message.type === 'poll_vote') {
       if (typeof message.id !== 'string' || !message.id || typeof message.optionIndex !== 'number') return
       const optionIndex = Math.max(0, Math.min(9, Math.floor(message.optionIndex)))
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { type: 'poll_vote', from: user, id: message.id, optionIndex })
+      sendToUser(partnerOf(user), { type: 'poll_vote', from: user, id: message.id, optionIndex })
       return
     }
 
@@ -1379,8 +1507,7 @@ wss.on('connection', socket => {
       if (drive.isEnabled()) {
         drive.mutateMessage(message.id, item => ({ ...item, starred })).catch(err => console.error('Drive star save failed:', err.message))
       }
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { type: 'message_star', from: user, id: message.id, starred })
+      sendToUser(partnerOf(user), { type: 'message_star', from: user, id: message.id, starred })
       return
     }
 
@@ -1392,8 +1519,7 @@ wss.on('connection', socket => {
       if (drive.isEnabled()) {
         drive.markMessagesRead(safeIds, user, readAt).catch(err => console.error('Drive read receipt save failed:', err.message))
       }
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { type: 'read_receipt', from: user, messageIds: safeIds, readAt })
+      sendToUser(partnerOf(user), { type: 'read_receipt', from: user, messageIds: safeIds, readAt })
       return
     }
 
@@ -1411,8 +1537,7 @@ wss.on('connection', socket => {
           return { ...item, reactions }
         }).catch(err => console.error('Drive reaction save failed:', err.message))
       }
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { type: 'message_reaction', from: user, id: message.id, emoji: message.emoji, action })
+      sendToUser(partnerOf(user), { type: 'message_reaction', from: user, id: message.id, emoji: message.emoji, action })
       return
     }
 
@@ -1425,17 +1550,14 @@ wss.on('connection', socket => {
           return { ...item, payload: message.payload, encScheme: message.encScheme || item.encScheme || 'ecdh', editedAt }
         }).catch(err => console.error('Drive edit save failed:', err.message))
       }
-      const destination = users.get(partnerOf(user))
-      if (destination) {
-        send(destination, {
-          type: 'message_edit',
-          from: user,
-          id: message.id,
-          payload: message.payload,
-          encScheme: message.encScheme || 'ecdh',
-          editedAt,
-        })
-      }
+      sendToUser(partnerOf(user), {
+        type: 'message_edit',
+        from: user,
+        id: message.id,
+        payload: message.payload,
+        encScheme: message.encScheme || 'ecdh',
+        editedAt,
+      })
       return
     }
 
@@ -1456,8 +1578,7 @@ wss.on('connection', socket => {
           return { ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() }
         }).catch(err => console.error('Drive delete save failed:', err.message))
       }
-      const destination = users.get(partnerOf(user))
-      if (destination) send(destination, { type: 'message_delete', from: user, id: message.id })
+      sendToUser(partnerOf(user), { type: 'message_delete', from: user, id: message.id })
       return
     }
 
@@ -1470,14 +1591,10 @@ wss.on('connection', socket => {
         send(socket, { type: 'error', error: 'Transfer id is required' })
         return
       }
-      const destination = users.get(partnerOf(user))
-      if (!destination) {
-        if (message.type === 'file_start') {
-          send(socket, { type: 'delivery_error', id: message.id, error: 'Recipient is offline' })
-        }
-        return
+      const sentCount = sendToUser(partnerOf(user), { ...message, from: user })
+      if (!sentCount && message.type === 'file_start') {
+        send(socket, { type: 'delivery_error', id: message.id, error: 'Recipient is offline' })
       }
-      send(destination, { ...message, from: user })
       return
     }
 
@@ -1486,22 +1603,187 @@ wss.on('connection', socket => {
       return
     }
 
-    if (['offer', 'answer', 'ice', 'call_accept', 'call_reject', 'call_end', 'call_busy', 'call_upgrade', 'key_exchange', 'recording_started', 'recording_stopped'].includes(message.type)) {
+    if (message.type === 'key_exchange') {
       if (message.to !== partnerOf(user)) {
         send(socket, { type: 'error', error: 'Signaling can only be sent to the paired user' })
         return
       }
-      const destination = users.get(partnerOf(user))
-      if (!destination && message.type === 'offer') {
-        sendPushToUser(partnerOf(user), {
-          title: profiles[user].displayName || user,
-          body: `Incoming ${message.mode === 'audio' ? 'audio' : 'video'} call`,
-          tag: 'pengiverse-call',
-        }).catch(() => undefined)
-        send(socket, { type: 'call_end', from: partnerOf(user), reason: 'Recipient is offline' })
+      sendToUser(partnerOf(user), { ...message, from: user })
+      return
+    }
+
+    if (['recording_started', 'recording_stopped'].includes(message.type)) {
+      if (message.to !== partnerOf(user)) return
+      const call = findCallForSocket(message.callId, socket, user)
+      if (call && call.state === 'answered') {
+        const peerSock = socket === call.callerSocket ? call.calleeSocket : call.callerSocket
+        if (peerSock?.readyState === 1) send(peerSock, { ...message, from: user, callId: call.callId })
+      } else {
+        sendToUser(partnerOf(user), { ...message, from: user })
+      }
+      return
+    }
+
+    if (['offer', 'answer', 'ice', 'call_accept', 'call_reject', 'call_end', 'call_busy', 'call_upgrade'].includes(message.type)) {
+      if (message.to !== partnerOf(user)) {
+        send(socket, { type: 'error', error: 'Signaling can only be sent to the paired user' })
         return
       }
-      send(destination, { ...message, from: user })
+      const callee = partnerOf(user)
+      pruneDeadCalls()
+
+      if (message.type === 'offer') {
+        const callId = typeof message.callId === 'string' && message.callId ? message.callId.slice(0, 64) : crypto.randomUUID()
+        if (!isUserOnline(callee)) {
+          sendPushToUser(callee, {
+            title: profiles[user].displayName || user,
+            body: `Incoming ${message.mode === 'audio' ? 'audio' : 'video'} call`,
+            tag: 'pengiverse-call',
+          }).catch(() => undefined)
+          send(socket, { type: 'call_end', from: callee, callId, reason: 'Recipient is offline' })
+          return
+        }
+        if (hasAnsweredCallForUser(callee)) {
+          send(socket, { type: 'call_busy', from: callee, callId })
+          return
+        }
+        const ringingSockets = new Set([...getSockets(callee)].filter(s => s.readyState === 1))
+        const offerPayload = { ...message, from: user, callId }
+        activeCalls.set(callId, {
+          callId,
+          callerUser: user,
+          callerSocket: socket,
+          calleeUser: callee,
+          calleeSocket: null,
+          state: 'ringing',
+          ringingSockets,
+          offerPayload,
+          earlyIce: [],
+          createdAt: Date.now(),
+        })
+        for (const s of ringingSockets) send(s, offerPayload)
+        send(socket, { type: 'call_ringing', from: callee, callId, devices: ringingSockets.size })
+        return
+      }
+
+      const call = findCallForSocket(message.callId, socket, user)
+
+      if (message.type === 'call_accept') {
+        if (!call) {
+          send(socket, { type: 'call_answered_elsewhere', callId: message.callId || '', reason: 'Call no longer active' })
+          return
+        }
+        if (call.calleeUser !== user) return
+        if (call.state === 'answered' && call.calleeSocket !== socket) {
+          send(socket, { type: 'call_answered_elsewhere', callId: call.callId, reason: 'Answered on another device' })
+          return
+        }
+        call.state = 'answered'
+        call.calleeSocket = socket
+        call.earlyIce = []
+        call.offerPayload = null
+        // Dismiss ringing on ALL other devices of this callee account
+        sendToUser(user, { type: 'call_answered_elsewhere', callId: call.callId, reason: 'Answered on another device' }, socket)
+        send(call.callerSocket, { ...message, from: user, callId: call.callId })
+        return
+      }
+
+      if (message.type === 'answer') {
+        if (!call) return
+        if (call.calleeUser === user) {
+          if (call.state === 'ringing') {
+            call.state = 'answered'
+            call.calleeSocket = socket
+            call.earlyIce = []
+            call.offerPayload = null
+            sendToUser(user, { type: 'call_answered_elsewhere', callId: call.callId, reason: 'Answered on another device' }, socket)
+          } else if (call.calleeSocket !== socket) {
+            send(socket, { type: 'call_answered_elsewhere', callId: call.callId, reason: 'Answered on another device' })
+            return
+          }
+          send(call.callerSocket, { ...message, from: user, callId: call.callId })
+        } else if (socket === call.callerSocket && call.calleeSocket) {
+          // Answer to a mid-call upgrade offer initiated by callee
+          send(call.calleeSocket, { ...message, from: user, callId: call.callId })
+        }
+        return
+      }
+
+      if (message.type === 'ice') {
+        if (!call) {
+          sendToUser(callee, { ...message, from: user })
+          return
+        }
+        const icePayload = { ...message, from: user, callId: call.callId }
+        if (socket === call.callerSocket) {
+          if (call.state === 'answered' && call.calleeSocket) {
+            send(call.calleeSocket, icePayload)
+          } else {
+            if (call.earlyIce.length < 60) call.earlyIce.push(icePayload)
+            for (const s of call.ringingSockets) send(s, icePayload)
+          }
+        } else if (socket === call.calleeSocket) {
+          send(call.callerSocket, icePayload)
+        }
+        return
+      }
+
+      if (message.type === 'call_upgrade') {
+        if (!call || call.state !== 'answered') return
+        const peerSock = socket === call.callerSocket ? call.calleeSocket : call.callerSocket
+        if (peerSock?.readyState === 1) send(peerSock, { ...message, from: user, callId: call.callId })
+        return
+      }
+
+      if (message.type === 'call_reject') {
+        if (!call) return
+        if (call.state === 'ringing' && call.calleeUser === user) {
+          call.ringingSockets.delete(socket)
+          if (call.ringingSockets.size === 0) {
+            activeCalls.delete(call.callId)
+            send(call.callerSocket, { type: 'call_reject', from: user, callId: call.callId })
+          }
+        }
+        return
+      }
+
+      if (message.type === 'call_busy') {
+        if (!call) return
+        if (call.state === 'ringing' && call.calleeUser === user) {
+          call.ringingSockets.delete(socket)
+          if (call.ringingSockets.size === 0) {
+            activeCalls.delete(call.callId)
+            send(call.callerSocket, { type: 'call_busy', from: user, callId: call.callId })
+          }
+        }
+        return
+      }
+
+      if (message.type === 'call_end') {
+        if (!call) return
+        if (call.state === 'ringing' && socket !== call.callerSocket) {
+          // Dismissing a ringing call on one device shouldn't hang up other ringing devices
+          call.ringingSockets.delete(socket)
+          if (call.ringingSockets.size === 0) {
+            activeCalls.delete(call.callId)
+            send(call.callerSocket, { type: 'call_end', from: user, callId: call.callId, reason: message.reason || 'Call declined' })
+          }
+          return
+        }
+        activeCalls.delete(call.callId)
+        if (socket === call.callerSocket) {
+          if (call.calleeSocket?.readyState === 1) {
+            send(call.calleeSocket, { type: 'call_end', from: user, callId: call.callId, reason: message.reason })
+          } else {
+            for (const s of call.ringingSockets) {
+              send(s, { type: 'call_end', from: user, callId: call.callId, reason: message.reason })
+            }
+          }
+        } else if (socket === call.calleeSocket) {
+          send(call.callerSocket, { type: 'call_end', from: user, callId: call.callId, reason: message.reason })
+        }
+        return
+      }
     }
   })
 
@@ -1510,16 +1792,24 @@ wss.on('connection', socket => {
 
   socket.on('close', () => {
     if (!user) return
-    if (users.get(user) === socket) {
-      users.delete(user)
+    removeUserSocket(user, socket)
+    cleanupSocketFromCalls(socket, user)
+    if (!isUserOnline(user)) {
       profiles[user].lastSeenAt = Date.now()
       saveLocalProfiles()
-      send(users.get(partnerOf(user)), { type: 'presence', user, online: false, profiles: publicProfiles() })
+      sendToUser(partnerOf(user), { type: 'presence', user, online: false, profiles: publicProfiles() })
     }
   })
 
   socket.on('error', () => {
-    if (user && users.get(user) === socket) users.delete(user)
+    if (!user) return
+    removeUserSocket(user, socket)
+    cleanupSocketFromCalls(socket, user)
+    if (!isUserOnline(user)) {
+      profiles[user].lastSeenAt = Date.now()
+      saveLocalProfiles()
+      sendToUser(partnerOf(user), { type: 'presence', user, online: false, profiles: publicProfiles() })
+    }
   })
 })
 
@@ -1552,14 +1842,14 @@ const dispatchScheduledItem = item => {
     ...(item.replyTo ? { replyTo: item.replyTo } : {}),
     ...(expiresAt ? { expiresAt } : {}),
   }
-  const dest = users.get(item.to)
-  const deliveredAt = dest ? sentAt : undefined
+  const destOnline = isUserOnline(item.to)
+  const deliveredAt = destOnline ? sentAt : undefined
   if (deliveredAt) record.deliveredAt = deliveredAt
   if (drive.isEnabled()) {
     drive.appendMessage(record).catch(err => console.error('Drive scheduled dispatch save failed:', err.message))
   }
-  if (dest) {
-    send(dest, { type: 'message', ...record })
+  if (destOnline) {
+    sendToUser(item.to, { type: 'message', ...record })
   } else {
     sendPushToUser(item.to, {
       title: profiles[item.from]?.displayName || item.from,
@@ -1567,14 +1857,11 @@ const dispatchScheduledItem = item => {
       tag: 'pengiverse-msg',
     }).catch(() => undefined)
   }
-  const senderSock = users.get(item.from)
-  if (senderSock) {
-    send(senderSock, {
-      type: 'scheduled_sent',
-      ...record,
-      deliveryStatus: dest ? 'delivered' : 'sent',
-    })
-  }
+  sendToUser(item.from, {
+    type: 'scheduled_sent',
+    ...record,
+    deliveryStatus: destOnline ? 'delivered' : 'sent',
+  })
 }
 
 const schedulerTimer = setInterval(() => {
@@ -1589,6 +1876,7 @@ const schedulerTimer = setInterval(() => {
 }, 1000)
 
 const heartbeat = setInterval(() => {
+  pruneDeadCalls()
   for (const client of wss.clients) {
     if (client.isAlive === false) {
       client.terminate()
