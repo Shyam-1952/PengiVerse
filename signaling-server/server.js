@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import { fileURLToPath, URL } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { DriveStorage, sanitizeMediaId } from './drive.js'
@@ -43,6 +44,7 @@ if (!process.env.ADMIN_PASSWORD || !process.env.PENGUIN_PASSWORD) {
 }
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_MEDIA_UPLOAD_BYTES = Number(process.env.MAX_MEDIA_UPLOAD_BYTES || 100 * 1024 * 1024)
+const MAX_WATCH_UPLOAD_BYTES = Number(process.env.MAX_WATCH_UPLOAD_BYTES || 2 * 1024 * 1024 * 1024)
 const sessionSecret = crypto
   .createHash('sha256')
   .update(process.env.SESSION_SECRET || `${process.env.ADMIN_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
@@ -159,7 +161,7 @@ const sanitizeScorePair = raw => ({
 const sanitizePlaylist = raw => {
   if (!Array.isArray(raw)) return []
   return raw
-    .filter(item => item && typeof item.id === 'string' && typeof item.url === 'string' && /^https?:\/\//i.test(item.url.trim()))
+    .filter(item => item && typeof item.id === 'string' && typeof item.url === 'string' && /^(https?:\/\/|watch_drive:[A-Za-z0-9_-]+)/i.test(item.url.trim()))
     .slice(0, 100)
     .map(item => ({
       id: item.id.slice(0, 64),
@@ -525,7 +527,9 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname.startsWith('/api/')) {
     await profilesReady
-    const session = authenticateHttp(req)
+    const isWatchStream = req.method === 'GET' && pathname.startsWith('/api/watch/stream/')
+    const queryToken = isWatchStream ? parsedUrl.searchParams.get('token') : ''
+    const session = authenticateHttp(req) || (queryToken ? verifySessionToken(queryToken) : null)
     if (!session) {
       sendJson(res, 401, { error: 'Unauthorized' })
       return
@@ -533,6 +537,120 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/drive/status') {
       sendJson(res, 200, { enabled: drive.isEnabled() })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/watch/videos') {
+      if (!drive.isEnabled()) {
+        sendJson(res, 200, { enabled: false, videos: [] })
+        return
+      }
+      try {
+        const videos = await drive.listWatchVideos()
+        sendJson(res, 200, { enabled: true, folder: 'PengiVerse/Watch_Together', videos })
+      } catch (err) {
+        sendJson(res, 502, { error: err.message || 'Failed to list Watch_Together videos' })
+      }
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/watch/upload') {
+      if (!drive.isEnabled()) {
+        sendJson(res, 503, { error: 'Google Drive storage is not configured' })
+        return
+      }
+      let tempFile = null
+      try {
+        tempFile = await streamRequestToTempFile(req, MAX_WATCH_UPLOAD_BYTES)
+        const rawName = parsedUrl.searchParams.get('name') || 'video.mp4'
+        const rawMime = parsedUrl.searchParams.get('mimeType') || req.headers['content-type'] || 'video/mp4'
+        const video = await drive.uploadWatchVideoFromFile({
+          fileName: rawName,
+          mimeType: rawMime,
+          filePath: tempFile.filePath,
+          totalSize: tempFile.totalSize,
+          uploader: session.user,
+        })
+        const payload = { type: 'watch_library_updated' }
+        for (const sock of users.values()) send(sock, payload)
+        sendJson(res, 200, { ok: true, video })
+      } catch (err) {
+        sendJson(res, err.statusCode || 502, { error: err.message || 'Failed to upload video to Watch_Together' })
+      } finally {
+        if (tempFile?.filePath) fs.unlink(tempFile.filePath, () => undefined)
+      }
+      return
+    }
+
+    if (isWatchStream) {
+      if (!drive.isEnabled()) {
+        sendJson(res, 503, { error: 'Google Drive storage is not configured' })
+        return
+      }
+      let fileId
+      try {
+        fileId = sanitizeMediaId(decodeURIComponent(pathname.slice('/api/watch/stream/'.length)))
+      } catch {
+        sendJson(res, 400, { error: 'Invalid video id' })
+        return
+      }
+      try {
+        const streamInfo = await drive.openWatchVideoStream(fileId, req.headers.range)
+        if (!streamInfo || !streamInfo.webStream) {
+          sendJson(res, 404, { error: 'Video not found in Watch_Together' })
+          return
+        }
+        const respHeaders = {
+          'Content-Type': streamInfo.contentType,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=3600',
+        }
+        if (streamInfo.contentLength) respHeaders['Content-Length'] = streamInfo.contentLength
+        if (streamInfo.contentRange) respHeaders['Content-Range'] = streamInfo.contentRange
+        res.writeHead(streamInfo.status, respHeaders)
+        const nodeStream = Readable.fromWeb(streamInfo.webStream)
+        res.on('close', () => {
+          if (!res.writableEnded) nodeStream.destroy()
+        })
+        nodeStream.on('error', () => {
+          if (!res.headersSent) res.writeHead(502)
+          res.end()
+        })
+        nodeStream.pipe(res)
+      } catch (err) {
+        if (!res.headersSent) {
+          sendJson(res, 502, { error: err.message || 'Failed to stream video from Drive' })
+        } else {
+          res.end()
+        }
+      }
+      return
+    }
+
+    if (req.method === 'DELETE' && pathname.startsWith('/api/watch/videos/')) {
+      if (!drive.isEnabled()) {
+        sendJson(res, 503, { error: 'Google Drive storage is not configured' })
+        return
+      }
+      let fileId
+      try {
+        fileId = sanitizeMediaId(decodeURIComponent(pathname.slice('/api/watch/videos/'.length)))
+      } catch {
+        sendJson(res, 400, { error: 'Invalid video id' })
+        return
+      }
+      try {
+        const result = await drive.deleteWatchVideo(fileId)
+        if (result.forbidden) {
+          sendJson(res, 403, { error: 'File is not in Watch_Together folder' })
+          return
+        }
+        const payload = { type: 'watch_library_updated' }
+        for (const sock of users.values()) send(sock, payload)
+        sendJson(res, 200, { ok: true, id: fileId, ...result })
+      } catch (err) {
+        sendJson(res, 502, { error: err.message || 'Failed to delete Watch_Together video' })
+      }
       return
     }
 

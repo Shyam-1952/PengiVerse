@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { ExternalLink, Gamepad2, Pause, Play, Plus, RefreshCw, Send, Shuffle, SkipBack, SkipForward, Sparkles, Trash2, Tv, Undo2, X } from 'lucide-react'
+import { ExternalLink, Gamepad2, HardDrive, Pause, Play, Plus, RefreshCw, Send, Shuffle, SkipBack, SkipForward, Sparkles, Trash2, Tv, Undo2, Upload, X } from 'lucide-react'
 import { triggerConfetti } from './enhancements'
+import { formatBytes } from './media'
 import type { AllGameScores, PlaylistItem } from './SpaceDrawer'
 
 const URL_REGEX = /(https?:\/\/[^\s<>]+)/i
@@ -108,12 +109,22 @@ function loadYouTubeIframeApi(): Promise<any> {
 }
 
 export type WatchReaction = { id: string; emoji: string }
+export type WatchDriveVideo = { id: string; name: string; mimeType: string; size: number; modifiedTime?: string }
 const WATCH_REACTIONS = ['😂', '❤️', '😮', '🔥', '👏']
 
 export function WatchTogetherModal({
   state,
   playlist,
   reactions,
+  driveEnabled = false,
+  driveVideos = [],
+  driveLoading = false,
+  driveUploadPct = null,
+  driveError = '',
+  resolveWatchUrl,
+  onRefreshDriveVideos,
+  onUploadDriveVideo,
+  onDeleteDriveVideo,
   onAddTrack,
   onRemoveTrack,
   onReact,
@@ -123,20 +134,35 @@ export function WatchTogetherModal({
   state: WatchSyncState
   playlist: PlaylistItem[]
   reactions: WatchReaction[]
+  driveEnabled?: boolean
+  driveVideos?: WatchDriveVideo[]
+  driveLoading?: boolean
+  driveUploadPct?: number | null
+  driveError?: string
+  resolveWatchUrl?: (url: string) => string
+  onRefreshDriveVideos?: () => void
+  onUploadDriveVideo?: (file: File) => void
+  onDeleteDriveVideo?: (id: string) => void
   onAddTrack: (title: string, url: string) => void
   onRemoveTrack: (id: string) => void
   onReact: (emoji: string) => void
   onSync: (action: 'load' | 'play' | 'pause' | 'seek', payload: { url?: string; time?: number }) => void
   onClose: () => void
 }) {
-  const [urlInput, setUrlInput] = useState(state.url)
+  const isDriveUrl = (url: string) => url.startsWith('watch_drive:')
+  const [urlInput, setUrlInput] = useState(isDriveUrl(state.url) ? '' : state.url)
   const [trackTitle, setTrackTitle] = useState('')
   const [ytApiFallback, setYtApiFallback] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const ytHostRef = useRef<HTMLDivElement>(null)
   const ytPlayerRef = useRef<any>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const suppressRef = useRef(false)
-  const ytId = state.url ? extractYouTubeId(state.url) : null
+  const activeIsDrive = isDriveUrl(state.url)
+  const activeDriveId = activeIsDrive ? state.url.slice('watch_drive:'.length) : ''
+  const activeDriveVideo = activeDriveId ? driveVideos.find(v => v.id === activeDriveId) : undefined
+  const resolvedUrl = state.url && resolveWatchUrl ? resolveWatchUrl(state.url) : state.url
+  const ytId = !activeIsDrive && state.url ? extractYouTubeId(state.url) : null
 
   const playIndex = (idx: number) => {
     if (!playlist.length) return
@@ -147,7 +173,7 @@ export function WatchTogetherModal({
   const currentIdx = playlist.findIndex(p => p.url === state.url)
 
   useEffect(() => {
-    setUrlInput(state.url)
+    setUrlInput(isDriveUrl(state.url) ? '' : state.url)
   }, [state.url])
 
   // YouTube IFrame API live sync
@@ -235,7 +261,7 @@ export function WatchTogetherModal({
             <button type="submit" className="secondary-button">Load</button>
           </form>
           {!state.url ? (
-            <p className="empty-recordings">Paste a YouTube or direct video/audio link to sync play/pause and seeks live with your partner.</p>
+            <p className="empty-recordings">Paste a YouTube or direct video/audio link, or pick an original-quality video from Google Drive below.</p>
           ) : ytId ? (
             <div className="watch-media-wrap">
               <div className="watch-frame-wrap">
@@ -267,12 +293,19 @@ export function WatchTogetherModal({
             </div>
           ) : (
             <div className="watch-media-wrap">
+              {activeIsDrive && (
+                <div className="watch-active-badge">
+                  <HardDrive size={13} />
+                  <span>{activeDriveVideo ? `${activeDriveVideo.name} · ${formatBytes(activeDriveVideo.size)} (Original quality)` : 'Streaming original quality from Google Drive'}</span>
+                </div>
+              )}
               <div className="watch-frame-wrap">
                 <video
                   ref={videoRef}
-                  src={state.url}
+                  src={resolvedUrl}
                   controls
                   playsInline
+                  preload="metadata"
                   style={{ width: '100%', height: '100%' }}
                   onPlay={() => { if (!suppressRef.current) onSync('play', { time: videoRef.current?.currentTime || 0 }) }}
                   onPause={() => { if (!suppressRef.current) onSync('pause', { time: videoRef.current?.currentTime || 0 }) }}
@@ -306,6 +339,109 @@ export function WatchTogetherModal({
           )}
 
           <div className="profile-divider" />
+          <div className="watch-drive-section">
+            <div className="watch-drive-header">
+              <div>
+                <strong><HardDrive size={14} className="inline-icon" /> Google Drive · PengiVerse/Watch_Together</strong>
+                <span className="watch-drive-note">Original unmodified quality · no compression or re-encoding</span>
+              </div>
+              {driveEnabled && (
+                <div className="watch-drive-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => onRefreshDriveVideos?.()}
+                    disabled={driveLoading || driveUploadPct !== null}
+                    title="Refresh Watch_Together folder"
+                    aria-label="Refresh Drive videos"
+                  >
+                    <RefreshCw size={13} className={driveLoading ? 'spin' : ''} />
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={driveUploadPct !== null}
+                  >
+                    <Upload size={13} /> Upload video
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="video/*,audio/*,.mkv,.mov,.avi,.webm,.mp4,.m4v"
+                    style={{ display: 'none' }}
+                    onChange={e => {
+                      const file = e.target.files?.[0]
+                      e.target.value = ''
+                      if (file) onUploadDriveVideo?.(file)
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+            {!driveEnabled ? (
+              <p className="watch-drive-note">Connect Google Drive on the server to store and stream Watch Together videos.</p>
+            ) : (
+              <>
+                {driveUploadPct !== null && (
+                  <div className="watch-drive-progress" role="status" aria-live="polite">
+                    <div className="watch-drive-progress-track">
+                      <div className="watch-drive-progress-fill" style={{ width: `${Math.min(100, Math.max(2, driveUploadPct))}%` }} />
+                    </div>
+                    <span>{driveUploadPct >= 100 ? 'Saving original file to Google Drive…' : `Uploading original video… ${driveUploadPct}%`}</span>
+                  </div>
+                )}
+                {driveError && <p className="watch-drive-error">{driveError}</p>}
+                {driveLoading && driveVideos.length === 0 ? (
+                  <p className="watch-drive-note">Loading PengiVerse/Watch_Together…</p>
+                ) : driveVideos.length === 0 ? (
+                  <p className="watch-drive-note">No videos yet. Upload a video here to watch it together in original quality (uses Google Drive <code>drive.file</code> scope, so only videos uploaded through PengiVerse appear here).</p>
+                ) : (
+                  <div className="watch-drive-list">
+                    {driveVideos.map(video => {
+                      const videoUrl = `watch_drive:${video.id}`
+                      const isActive = state.url === videoUrl
+                      return (
+                        <div key={video.id} className={`watch-drive-row${isActive ? ' active' : ''}`}>
+                          <div className="watch-drive-meta">
+                            <span className="watch-drive-name" title={video.name}>{video.name}</span>
+                            <span className="watch-drive-sub">{formatBytes(video.size)}{video.mimeType ? ` · ${video.mimeType}` : ''}</span>
+                          </div>
+                          <div className="watch-drive-row-btns">
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => {
+                                setYtApiFallback(false)
+                                onSync('load', { url: videoUrl, time: 0 })
+                              }}
+                            >
+                              <Play size={12} /> {isActive ? 'Playing' : 'Play'}
+                            </button>
+                            <button
+                              type="button"
+                              className="date-del"
+                              aria-label={`Delete ${video.name}`}
+                              title="Delete from Watch_Together"
+                              onClick={() => {
+                                if (window.confirm(`Delete "${video.name}" from PengiVerse/Watch_Together?`)) {
+                                  onDeleteDriveVideo?.(video.id)
+                                }
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="profile-divider" />
           <div className="setting-group">
             <label>Shared Playlist / Queue ({playlist.length})</label>
             <div className="pin-row">
@@ -313,9 +449,11 @@ export function WatchTogetherModal({
               <button
                 type="button"
                 className="secondary-button"
-                disabled={!urlInput.trim() || !/^https?:\/\//i.test(urlInput.trim())}
+                disabled={!(activeIsDrive || (urlInput.trim() && /^https?:\/\//i.test(urlInput.trim())))}
                 onClick={() => {
-                  onAddTrack(trackTitle.trim() || 'Saved track', urlInput.trim())
+                  const targetUrl = activeIsDrive ? state.url : urlInput.trim()
+                  const fallbackTitle = activeDriveVideo?.name || 'Saved track'
+                  onAddTrack(trackTitle.trim() || fallbackTitle, targetUrl)
                   setTrackTitle('')
                 }}
               >

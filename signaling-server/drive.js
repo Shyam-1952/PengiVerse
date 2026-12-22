@@ -5,6 +5,7 @@ const DRIVE_API = 'https://www.googleapis.com/drive/v3'
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3'
 const APP_FOLDER_NAME = 'PengiVerse'
 const MEDIA_FOLDER_NAME = 'media'
+const WATCH_FOLDER_NAME = 'Watch_Together'
 const MESSAGES_FILE_NAME = 'messages.json'
 const PROFILES_FILE_NAME = 'profiles.json'
 const SCHEDULED_FILE_NAME = 'scheduled.json'
@@ -27,6 +28,8 @@ export class DriveStorage {
     this.appFolderId = this.configuredFolderId || ''
     this.appFolderPromise = null
     this.mediaFolderId = ''
+    this.watchFolderId = ''
+    this.watchFolderPromise = null
     this.userFolderCache = new Map()
     this.folderPromises = new Map()
     this.messagesFileId = ''
@@ -127,6 +130,123 @@ export class DriveStorage {
     const existing = await this.findFile(MEDIA_FOLDER_NAME, parent, 'application/vnd.google-apps.folder')
     this.mediaFolderId = existing || await this.createFolder(MEDIA_FOLDER_NAME, parent)
     return this.mediaFolderId
+  }
+
+  async ensureWatchFolder() {
+    if (this.watchFolderId) return this.watchFolderId
+    if (!this.watchFolderPromise) {
+      this.watchFolderPromise = (async () => {
+        const parent = await this.ensureAppFolder()
+        const existing = await this.findFile(WATCH_FOLDER_NAME, parent, 'application/vnd.google-apps.folder')
+        this.watchFolderId = existing || await this.createFolder(WATCH_FOLDER_NAME, parent)
+        return this.watchFolderId
+      })().finally(() => { this.watchFolderPromise = null })
+    }
+    return this.watchFolderPromise
+  }
+
+  async listWatchVideos() {
+    if (!this.isEnabled()) return []
+    const folderId = await this.ensureWatchFolder()
+    const esc = value => String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    const q = encodeURIComponent(`'${esc(folderId)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`)
+    const res = await this.driveFetch(
+      `${this.apiBase}/files?q=${q}&fields=files(id,name,mimeType,size,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=100`,
+    )
+    if (res.status === 404) {
+      this.watchFolderId = ''
+      return []
+    }
+    if (!res.ok) throw new Error(`Drive Watch_Together list failed (${res.status})`)
+    const data = await res.json()
+    return (data.files || []).map(f => ({
+      id: f.id,
+      name: f.name || 'video',
+      mimeType: f.mimeType || 'video/mp4',
+      size: Number(f.size || 0),
+      modifiedTime: f.modifiedTime || '',
+    }))
+  }
+
+  async uploadWatchVideoFromFile({ fileName, mimeType, filePath, totalSize, uploader }) {
+    if (!this.isEnabled()) throw new Error('Google Drive storage is not configured')
+    const folderId = await this.ensureWatchFolder()
+    const safeName = String(fileName || 'video.mp4').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').trim() || 'video.mp4'
+    const resolvedMime = mimeType && mimeType.includes('/') ? mimeType : 'video/mp4'
+    const appProperties = { pengiverseWatch: '1', uploadedBy: uploader === 'Admin' ? 'Admin' : 'Penguin' }
+
+    let fileId
+    if (totalSize > RESUMABLE_THRESHOLD_BYTES) {
+      fileId = await this.uploadResumableFromFile({
+        name: safeName,
+        mimeType: resolvedMime,
+        parentId: folderId,
+        appProperties,
+        filePath,
+        totalSize,
+      })
+    } else {
+      const bodyBuffer = fs.readFileSync(filePath)
+      fileId = await this.uploadMultipart({
+        name: safeName,
+        mimeType: resolvedMime,
+        parentId: folderId,
+        appProperties,
+        body: bodyBuffer,
+      })
+    }
+    return {
+      id: fileId,
+      name: safeName,
+      mimeType: resolvedMime,
+      size: totalSize,
+      modifiedTime: new Date().toISOString(),
+      path: `${APP_FOLDER_NAME}/${WATCH_FOLDER_NAME}/${safeName}`,
+    }
+  }
+
+  async openWatchVideoStream(fileId, rangeHeader) {
+    if (!this.isEnabled()) return null
+    const safeId = sanitizeMediaId(fileId)
+    const folderId = await this.ensureWatchFolder()
+    const metaRes = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(safeId)}?fields=id,name,mimeType,size,parents,trashed`)
+    if (metaRes.status === 404) return null
+    if (!metaRes.ok) throw new Error(`Drive video metadata failed (${metaRes.status})`)
+    const meta = await metaRes.json()
+    if (meta.trashed || !Array.isArray(meta.parents) || !meta.parents.includes(folderId)) {
+      return null
+    }
+    const headers = {}
+    if (rangeHeader) headers.Range = rangeHeader
+    const res = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(safeId)}?alt=media`, { headers })
+    if (res.status === 404) return null
+    if (!res.ok && res.status !== 206) {
+      throw new Error(`Drive video stream failed (${res.status})`)
+    }
+    return {
+      status: res.status,
+      contentType: meta.mimeType || res.headers.get('content-type') || 'video/mp4',
+      contentLength: res.headers.get('content-length') || (meta.size ? String(meta.size) : ''),
+      contentRange: res.headers.get('content-range') || '',
+      acceptRanges: 'bytes',
+      webStream: res.body,
+    }
+  }
+
+  async deleteWatchVideo(fileId) {
+    if (!this.isEnabled()) return { deleted: false }
+    const safeId = sanitizeMediaId(fileId)
+    const folderId = await this.ensureWatchFolder()
+    const metaRes = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(safeId)}?fields=id,parents,trashed`)
+    if (metaRes.status === 404) return { deleted: true }
+    if (!metaRes.ok) throw new Error(`Drive video lookup failed (${metaRes.status})`)
+    const meta = await metaRes.json()
+    if (meta.trashed) return { deleted: true }
+    if (!Array.isArray(meta.parents) || !meta.parents.includes(folderId)) {
+      return { deleted: false, forbidden: true }
+    }
+    const res = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(safeId)}`, { method: 'DELETE' })
+    return { deleted: res.ok || res.status === 404 }
   }
 
   async ensureMessagesFile() {
@@ -506,7 +626,15 @@ export class DriveStorage {
       while (offset < totalSize) {
         const chunkLen = Math.min(RESUMABLE_CHUNK_BYTES, totalSize - offset)
         const buf = Buffer.allocUnsafe(chunkLen)
-        fs.readSync(fd, buf, 0, chunkLen, offset)
+        let bytesRead = 0
+        while (bytesRead < chunkLen) {
+          const n = fs.readSync(fd, buf, bytesRead, chunkLen - bytesRead, offset + bytesRead)
+          if (n <= 0) break
+          bytesRead += n
+        }
+        if (bytesRead !== chunkLen) {
+          throw new Error(`Unexpected EOF reading temp upload (${bytesRead}/${chunkLen})`)
+        }
         const end = offset + chunkLen - 1
         const putRes = await fetch(uploadUrl, {
           method: 'PUT',

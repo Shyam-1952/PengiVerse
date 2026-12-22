@@ -77,6 +77,7 @@ import {
   type MemoryGameState,
   type RpsChoice,
   type RpsState,
+  type WatchDriveVideo,
   type WatchReaction,
   type WatchSyncState,
 } from './FunSuite'
@@ -434,6 +435,10 @@ function App() {
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav' | 'sticker'>('emoji')
   const [showWatch, setShowWatch] = useState(false)
   const [watchState, setWatchState] = useState<WatchSyncState>({ url: '', playing: false, time: 0, seq: 0 })
+  const [watchDriveVideos, setWatchDriveVideos] = useState<WatchDriveVideo[]>([])
+  const [watchDriveLoading, setWatchDriveLoading] = useState(false)
+  const [watchDriveUploadPct, setWatchDriveUploadPct] = useState<number | null>(null)
+  const [watchDriveError, setWatchDriveError] = useState('')
   const [showDoodle, setShowDoodle] = useState(false)
   const [showGames, setShowGames] = useState(false)
   const [gameState, setGameState] = useState<GameState>({ board: Array(9).fill(''), turn: 'Admin', scores: { Admin: 0, Penguin: 0 } })
@@ -589,6 +594,21 @@ function App() {
       .then(d => { if (d?.quota) setDriveQuota(d.quota) })
       .catch(() => undefined)
   }, [showGallery, driveEnabled])
+
+  // Auto-fetch Watch_Together videos whenever Watch Together opens
+  useEffect(() => {
+    if (!showWatch || !driveEnabled || !sessionTokenRef.current || !apiBaseRef.current) return
+    setWatchDriveLoading(true)
+    setWatchDriveError('')
+    fetch(`${apiBaseRef.current}/api/watch/videos`, { headers: { Authorization: `Bearer ${sessionTokenRef.current}` } })
+      .then(async r => {
+        const d = await r.json().catch(() => ({}))
+        if (!r.ok) throw new Error(d?.error || 'Could not load Watch_Together videos')
+        if (Array.isArray(d?.videos)) setWatchDriveVideos(d.videos)
+      })
+      .catch(err => setWatchDriveError(err instanceof Error ? err.message : 'Could not load Watch_Together videos'))
+      .finally(() => setWatchDriveLoading(false))
+  }, [showWatch, driveEnabled])
 
   // Speaking glow ring on audio/video calls via Web Audio AnalyserNode
   useEffect(() => {
@@ -1352,6 +1372,15 @@ function App() {
           if (message.action === 'load' && message.url) setShowWatch(true)
           return
         }
+        if (message.type === 'watch_library_updated') {
+          if (sessionTokenRef.current && apiBaseRef.current) {
+            fetch(`${apiBaseRef.current}/api/watch/videos`, { headers: { Authorization: `Bearer ${sessionTokenRef.current}` } })
+              .then(r => r.ok ? r.json() : null)
+              .then(d => { if (Array.isArray(d?.videos)) setWatchDriveVideos(d.videos) })
+              .catch(() => undefined)
+          }
+          return
+        }
         if (message.type === 'game_event') {
           if (message.action === 'move' && Array.isArray(message.board)) {
             setGameState({
@@ -1948,6 +1977,10 @@ function App() {
     setShowEmoji(false)
     setShowScheduled(false)
     setScheduledItems([])
+    setShowWatch(false)
+    setWatchDriveVideos([])
+    setWatchDriveUploadPct(null)
+    setWatchDriveError('')
     setScheduledError('')
     scheduledTextCacheRef.current.clear()
     setShowMediaMenu(false)
@@ -2528,6 +2561,82 @@ function App() {
     saveVaultPassphrase('')
     setVaultPassphraseActive(false)
     setProfileSuccess('Switched back to automatic encryption.')
+  }
+
+  const resolveWatchUrl = (url: string) => {
+    if (!url.startsWith('watch_drive:')) return url
+    const fileId = url.slice('watch_drive:'.length)
+    if (!fileId || !apiBaseRef.current || !sessionTokenRef.current) return ''
+    return `${apiBaseRef.current}/api/watch/stream/${encodeURIComponent(fileId)}?token=${encodeURIComponent(sessionTokenRef.current)}`
+  }
+
+  const refreshWatchVideos = async () => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    setWatchDriveLoading(true)
+    setWatchDriveError('')
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/watch/videos`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error || 'Could not load Watch_Together videos')
+      setWatchDriveVideos(Array.isArray(data?.videos) ? data.videos : [])
+    } catch (err) {
+      setWatchDriveError(err instanceof Error ? err.message : 'Could not load Watch_Together videos')
+    } finally {
+      setWatchDriveLoading(false)
+    }
+  }
+
+  const uploadWatchVideo = (file: File) => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    setWatchDriveError('')
+    setWatchDriveUploadPct(0)
+    const mimeType = file.type || 'video/mp4'
+    const endpoint = `${apiBaseRef.current}/api/watch/upload?name=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(mimeType)}`
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', endpoint)
+    xhr.setRequestHeader('Authorization', `Bearer ${sessionTokenRef.current}`)
+    xhr.setRequestHeader('Content-Type', mimeType)
+    xhr.upload.onprogress = ev => {
+      if (ev.lengthComputable && ev.total > 0) {
+        setWatchDriveUploadPct(Math.round((ev.loaded / ev.total) * 100))
+      }
+    }
+    xhr.onload = () => {
+      setWatchDriveUploadPct(null)
+      let parsed: any = null
+      try { parsed = JSON.parse(xhr.responseText || '{}') } catch { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300 && parsed?.video) {
+        setWatchDriveVideos(prev => [parsed.video, ...prev.filter(v => v.id !== parsed.video.id)])
+      } else {
+        setWatchDriveError(parsed?.error || `Upload failed (${xhr.status})`)
+      }
+    }
+    xhr.onerror = () => {
+      setWatchDriveUploadPct(null)
+      setWatchDriveError('Network error while uploading video.')
+    }
+    xhr.send(file)
+  }
+
+  const deleteWatchVideo = async (fileId: string) => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    setWatchDriveError('')
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/watch/videos/${encodeURIComponent(fileId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error || 'Could not delete video')
+      setWatchDriveVideos(prev => prev.filter(v => v.id !== fileId))
+      if (watchState.url === `watch_drive:${fileId}`) {
+        handleWatchSync('load', { url: '', time: 0 })
+      }
+    } catch (err) {
+      setWatchDriveError(err instanceof Error ? err.message : 'Could not delete video')
+    }
   }
 
   const handleWatchSync = (action: 'load' | 'play' | 'pause' | 'seek', payload: { url?: string; time?: number }) => {
@@ -4861,6 +4970,15 @@ function App() {
           state={watchState}
           playlist={space.playlist || []}
           reactions={watchReactions}
+          driveEnabled={driveEnabled}
+          driveVideos={watchDriveVideos}
+          driveLoading={watchDriveLoading}
+          driveUploadPct={watchDriveUploadPct}
+          driveError={watchDriveError}
+          resolveWatchUrl={resolveWatchUrl}
+          onRefreshDriveVideos={refreshWatchVideos}
+          onUploadDriveVideo={uploadWatchVideo}
+          onDeleteDriveVideo={deleteWatchVideo}
           onAddTrack={handleAddPlaylistTrack}
           onRemoveTrack={handleRemovePlaylistTrack}
           onReact={handleWatchReact}
