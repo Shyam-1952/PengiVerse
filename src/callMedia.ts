@@ -79,8 +79,8 @@ export async function captureBestVideoStream(
       height: { ideal: target.height },
       frameRate: { ideal: target.fps },
       aspectRatio: { ideal: 16 / 9 },
-      resizeMode: 'none' as any,
-    },
+      resizeMode: 'none',
+    } as MediaTrackConstraints & { resizeMode?: string },
     {
       ...baseDevice,
       width: { ideal: Math.min(target.width, 1920) },
