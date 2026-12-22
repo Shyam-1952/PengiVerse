@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Camera, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FlipHorizontal2, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, Scan, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Camera, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FlipHorizontal2, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneCall, PhoneOff, PictureInPicture2, Pin, Plus, Scan, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { CallLogModal, type CallLogEntry } from './CallLogModal'
 import { CameraCaptureModal } from './CameraCaptureModal'
 import {
   captureBestAudioStream,
@@ -457,6 +458,13 @@ function App() {
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav' | 'sticker'>('emoji')
   const [showWatch, setShowWatch] = useState(false)
   const [showCameraModal, setShowCameraModal] = useState(false)
+  const [showCallLogs, setShowCallLogs] = useState(false)
+  const [callLogs, setCallLogs] = useState<CallLogEntry[]>([])
+  const [callLogsLoading, setCallLogsLoading] = useState(false)
+  const [callLogsError, setCallLogsError] = useState('')
+  const [lastSeenCallLogTs, setLastSeenCallLogTs] = useState<number>(() => {
+    try { return Number(localStorage.getItem('pengiverse-calllog-seen-ts') || 0) } catch { return 0 }
+  })
   const [showLogoutModal, setShowLogoutModal] = useState(false)
   const [watchState, setWatchState] = useState<WatchSyncState>({ url: '', playing: false, time: 0, seq: 0 })
   const [watchDriveVideos, setWatchDriveVideos] = useState<WatchDriveVideo[]>([])
@@ -777,6 +785,7 @@ function App() {
         setShowSpace(false)
         setShowWatch(false)
         setShowCameraModal(false)
+        setShowCallLogs(false)
         setShowLogoutModal(false)
         setShowDoodle(false)
         setShowGames(false)
@@ -1275,6 +1284,10 @@ function App() {
               if (activeToken) {
                 hydrateDriveHistory(vaultKey, wsUrl, activeToken).catch(() => undefined)
                 refreshScheduled(signalingHttpBase(wsUrl), activeToken, vaultKey).catch(() => undefined)
+                fetch(`${signalingHttpBase(wsUrl)}/api/call-logs`, { headers: { Authorization: `Bearer ${activeToken}` } })
+                  .then(r => r.ok ? r.json() : null)
+                  .then(d => { if (Array.isArray(d?.logs)) setCallLogs(d.logs) })
+                  .catch(() => undefined)
               }
             } catch {
               driveEnabledRef.current = false
@@ -1283,11 +1296,29 @@ function App() {
           } else {
             const activeToken = sessionTokenRef.current || message.token
             const wsUrl = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
-            if (activeToken) refreshScheduled(signalingHttpBase(wsUrl), activeToken, null).catch(() => undefined)
+            if (activeToken) {
+              refreshScheduled(signalingHttpBase(wsUrl), activeToken, null).catch(() => undefined)
+              fetch(`${signalingHttpBase(wsUrl)}/api/call-logs`, { headers: { Authorization: `Bearer ${activeToken}` } })
+                .then(r => r.ok ? r.json() : null)
+                .then(d => { if (Array.isArray(d?.logs)) setCallLogs(d.logs) })
+                .catch(() => undefined)
+            }
           }
           setPassword('')
           await sendKeyExchange(socket, true)
           flushOfflineOutbox(currentSocket).catch(() => undefined)
+        }
+        if (message.type === 'call_log_updated' && message.entry?.id) {
+          setCallLogs(prev => [message.entry as CallLogEntry, ...prev.filter(x => x.id !== message.entry.id)].slice(0, 500))
+          return
+        }
+        if (message.type === 'call_log_deleted' && message.id) {
+          setCallLogs(prev => prev.filter(x => x.id !== message.id))
+          return
+        }
+        if (message.type === 'call_logs_cleared') {
+          setCallLogs([])
+          return
         }
         if (message.type === 'scheduled_updated') {
           const activeToken = sessionTokenRef.current
@@ -2056,6 +2087,9 @@ function App() {
     setScheduledItems([])
     setShowWatch(false)
     setShowCameraModal(false)
+    setShowCallLogs(false)
+    setCallLogs([])
+    setCallLogsError('')
     setWatchDriveVideos([])
     setWatchDriveUploadPct(null)
     setWatchDriveError('')
@@ -2716,6 +2750,58 @@ function App() {
       setWatchDriveError(err instanceof Error ? err.message : 'Could not delete video')
     }
   }
+
+  const refreshCallLogs = async () => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    setCallLogsLoading(true)
+    setCallLogsError('')
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/call-logs`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error || 'Could not load call history')
+      setCallLogs(Array.isArray(data?.logs) ? data.logs : [])
+    } catch (err) {
+      setCallLogsError(err instanceof Error ? err.message : 'Could not load call history')
+    } finally {
+      setCallLogsLoading(false)
+    }
+  }
+
+  const openCallLogsModal = () => {
+    const now = Date.now()
+    setLastSeenCallLogTs(now)
+    try { localStorage.setItem('pengiverse-calllog-seen-ts', String(now)) } catch { /* ignore */ }
+    setShowCallLogs(true)
+    refreshCallLogs()
+  }
+
+  const deleteCallLogEntry = async (id: string) => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    setCallLogs(prev => prev.filter(x => x.id !== id))
+    try {
+      await fetch(`${apiBaseRef.current}/api/call-logs/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+    } catch { /* ignore */ }
+  }
+
+  const clearAllCallLogs = async () => {
+    if (!apiBaseRef.current || !sessionTokenRef.current) return
+    setCallLogs([])
+    try {
+      await fetch(`${apiBaseRef.current}/api/call-logs`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+    } catch { /* ignore */ }
+  }
+
+  const unseenMissedCallCount = user
+    ? callLogs.filter(x => x.callee === user.username && (x.status === 'missed' || x.status === 'cancelled' || x.status === 'busy') && (x.startedAt || 0) > lastSeenCallLogTs).length
+    : 0
 
   const handleWatchSync = (action: 'load' | 'play' | 'pause' | 'seek', payload: { url?: string; time?: number }) => {
     setWatchState(prev => ({
@@ -4403,6 +4489,7 @@ function App() {
             <button className="desktop-only-action" aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
             <button className="desktop-only-action" aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
             <button className="desktop-only-action" aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
+            <button className="desktop-only-action schedule-trigger-btn" aria-label="Call history" title="Call history" onClick={openCallLogsModal}><PhoneCall size={17} />{unseenMissedCallCount > 0 && <span className="missed-call-badge">{unseenMissedCallCount}</span>}</button>
             <button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={17} /></button>
             <button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={17} /></button>
             <button className="desktop-only-action" aria-label="Log out" title="Log out" onClick={() => setShowLogoutModal(true)}><LogOut size={17} /></button>
@@ -4966,6 +5053,7 @@ function App() {
               <button className="close-button" aria-label="Close menu" onClick={() => setShowMobileMenu(false)}><X size={18} /></button>
             </div>
             <div className="mobile-menu-grid">
+              <button type="button" onClick={() => { setShowMobileMenu(false); openCallLogsModal() }}><PhoneCall size={19} /><span>Call History{unseenMissedCallCount > 0 ? ` (${unseenMissedCallCount})` : ''}</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); setShowWatch(true) }}><Tv size={19} /><span>Watch Together</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); setShowGames(true) }}><Gamepad2 size={19} /><span>Mini-Games</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); setShowSpace(true) }}><CalendarHeart size={19} /><span>Our Space</span></button>
@@ -5405,6 +5493,21 @@ function App() {
           hasPin={Boolean(lockSettings.pinHash)}
           error={lockError}
           onUnlock={handleUnlock}
+        />
+      )}
+
+      {showCallLogs && (
+        <CallLogModal
+          logs={callLogs}
+          myId={user.username}
+          partnerName={partnerDisplayName}
+          loading={callLogsLoading}
+          error={callLogsError}
+          onRefresh={refreshCallLogs}
+          onCallBack={mode => startCall(mode)}
+          onDelete={deleteCallLogEntry}
+          onClearAll={clearAllCallLogs}
+          onClose={() => setShowCallLogs(false)}
         />
       )}
 

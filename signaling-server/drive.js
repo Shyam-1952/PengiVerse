@@ -9,6 +9,7 @@ const WATCH_FOLDER_NAME = 'Watch_Together'
 const MESSAGES_FILE_NAME = 'messages.json'
 const PROFILES_FILE_NAME = 'profiles.json'
 const SCHEDULED_FILE_NAME = 'scheduled.json'
+const CALL_LOGS_FILE_NAME = 'call_logs.json'
 const MAX_MESSAGES_STORED = 5000
 const RESUMABLE_THRESHOLD_BYTES = 5 * 1024 * 1024 // Stream via resumable upload above 5 MB
 const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024 // Must be multiple of 256 KB per Google Drive spec
@@ -35,9 +36,11 @@ export class DriveStorage {
     this.messagesFileId = ''
     this.profilesFileId = ''
     this.scheduledFileId = ''
+    this.callLogsFileId = ''
     this.writeQueue = Promise.resolve()
     this.profilesWriteQueue = Promise.resolve()
     this.scheduledWriteQueue = Promise.resolve()
+    this.callLogsWriteQueue = Promise.resolve()
     this.mediaFileIdCache = new Map()
   }
 
@@ -363,6 +366,54 @@ export class DriveStorage {
     return job
   }
 
+  async ensureCallLogsFile() {
+    if (this.callLogsFileId) return this.callLogsFileId
+    const parent = await this.ensureAppFolder()
+    const existing = await this.findFile(CALL_LOGS_FILE_NAME, parent, '')
+    if (existing) {
+      this.callLogsFileId = existing
+      return existing
+    }
+    const fileId = await this.uploadMultipart({
+      name: CALL_LOGS_FILE_NAME,
+      mimeType: 'application/json',
+      parentId: parent,
+      body: Buffer.from('[]', 'utf8'),
+    })
+    this.callLogsFileId = fileId
+    return fileId
+  }
+
+  async loadCallLogs() {
+    if (!this.isEnabled()) return []
+    const fileId = await this.ensureCallLogsFile()
+    const res = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(fileId)}?alt=media`)
+    if (res.status === 404) {
+      this.callLogsFileId = ''
+      return []
+    }
+    if (!res.ok) throw new Error(`Drive call logs read failed (${res.status})`)
+    const text = await res.text()
+    try {
+      const parsed = JSON.parse(text)
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+
+  saveCallLogs(items) {
+    if (!this.isEnabled()) return Promise.resolve(false)
+    const snapshot = JSON.stringify(items)
+    const job = this.callLogsWriteQueue.then(async () => {
+      const fileId = await this.ensureCallLogsFile()
+      await this.updateFileContent(fileId, Buffer.from(snapshot, 'utf8'), 'application/json')
+      return true
+    })
+    this.callLogsWriteQueue = job.catch(() => undefined)
+    return job
+  }
+
   async ensureUserBoxFolder(user, box) {
     const safeUser = user === 'Admin' ? 'Admin' : 'Penguin'
     const safeBox = box === 'Sent' ? 'Sent' : 'Received'
@@ -485,6 +536,11 @@ export class DriveStorage {
     if (res.status === 404 && fileId === this.scheduledFileId) {
       this.scheduledFileId = ''
       const recreated = await this.ensureScheduledFile()
+      return this.updateFileContent(recreated, buf, mimeType)
+    }
+    if (res.status === 404 && fileId === this.callLogsFileId) {
+      this.callLogsFileId = ''
+      const recreated = await this.ensureCallLogsFile()
       return this.updateFileContent(recreated, buf, mimeType)
     }
     if (!res.ok) {

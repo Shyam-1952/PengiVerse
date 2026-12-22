@@ -101,6 +101,58 @@ const broadcastAll = payload => {
     for (const s of set) send(s, payload)
   }
 }
+const LOCAL_CALL_LOGS_PATH = path.join(path.dirname(LOCAL_SCHEDULED_PATH), 'call-logs.json')
+const MAX_CALL_LOGS = 500
+let callLogs = []
+const loadLocalCallLogs = () => {
+  try {
+    if (!fs.existsSync(LOCAL_CALL_LOGS_PATH)) return
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_CALL_LOGS_PATH, 'utf8'))
+    if (Array.isArray(parsed)) callLogs = parsed.filter(x => x && typeof x.id === 'string').slice(0, MAX_CALL_LOGS)
+  } catch (err) {
+    console.warn('Could not read local call logs cache:', err.message)
+  }
+}
+const saveLocalCallLogs = () => {
+  try {
+    fs.mkdirSync(path.dirname(LOCAL_CALL_LOGS_PATH), { recursive: true })
+    fs.writeFileSync(LOCAL_CALL_LOGS_PATH, JSON.stringify(callLogs), 'utf8')
+  } catch (err) {
+    console.warn('Could not write local call logs cache:', err.message)
+  }
+}
+const persistCallLogs = () => {
+  saveLocalCallLogs()
+  if (drive.isEnabled()) {
+    drive.saveCallLogs(callLogs).catch(err => console.error('Drive call logs save failed:', err.message))
+  }
+}
+const recordCallLog = ({ id, caller, callee, mode, status, startedAt, answeredAt, endedAt }) => {
+  const entryId = id || crypto.randomUUID()
+  const finalEnded = typeof endedAt === 'number' ? endedAt : Date.now()
+  const finalStarted = typeof startedAt === 'number' ? startedAt : finalEnded
+  const finalAnswered = typeof answeredAt === 'number' && answeredAt > 0 ? answeredAt : undefined
+  const durationSec = finalAnswered && status === 'completed'
+    ? Math.max(0, Math.round((finalEnded - finalAnswered) / 1000))
+    : 0
+  const entry = {
+    id: entryId,
+    caller: caller === 'Admin' ? 'Admin' : 'Penguin',
+    callee: callee === 'Admin' ? 'Admin' : 'Penguin',
+    mode: mode === 'audio' ? 'audio' : 'video',
+    status,
+    startedAt: finalStarted,
+    ...(finalAnswered ? { answeredAt: finalAnswered } : {}),
+    endedAt: finalEnded,
+    durationSec,
+  }
+  callLogs = [entry, ...callLogs.filter(x => x.id !== entryId)].slice(0, MAX_CALL_LOGS)
+  persistCallLogs()
+  broadcastAll({ type: 'call_log_updated', entry })
+  return entry
+}
+loadLocalCallLogs()
+
 const pruneDeadCalls = () => {
   const now = Date.now()
   for (const [callId, call] of activeCalls.entries()) {
@@ -109,11 +161,31 @@ const pruneDeadCalls = () => {
       for (const s of call.ringingSockets) {
         if (s.readyState === 1) send(s, { type: 'call_end', from: call.callerUser, callId, reason: 'Caller disconnected' })
       }
+      recordCallLog({
+        id: callId,
+        caller: call.callerUser,
+        callee: call.calleeUser,
+        mode: call.mode,
+        status: call.state === 'answered' ? 'completed' : 'missed',
+        startedAt: call.createdAt,
+        answeredAt: call.answeredAt,
+        endedAt: now,
+      })
       activeCalls.delete(callId)
       continue
     }
     if (call.state === 'answered' && call.calleeSocket?.readyState !== 1) {
       send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'Partner disconnected' })
+      recordCallLog({
+        id: callId,
+        caller: call.callerUser,
+        callee: call.calleeUser,
+        mode: call.mode,
+        status: 'completed',
+        startedAt: call.createdAt,
+        answeredAt: call.answeredAt,
+        endedAt: now,
+      })
       activeCalls.delete(callId)
       continue
     }
@@ -126,9 +198,27 @@ const pruneDeadCalls = () => {
         for (const s of call.ringingSockets) {
           send(s, { type: 'call_end', from: call.callerUser, callId, reason: 'Missed call' })
         }
+        recordCallLog({
+          id: callId,
+          caller: call.callerUser,
+          callee: call.calleeUser,
+          mode: call.mode,
+          status: 'missed',
+          startedAt: call.createdAt,
+          endedAt: now,
+        })
         activeCalls.delete(callId)
       } else if (call.ringingSockets.size === 0 && !isUserOnline(call.calleeUser)) {
         send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'Recipient went offline' })
+        recordCallLog({
+          id: callId,
+          caller: call.callerUser,
+          callee: call.calleeUser,
+          mode: call.mode,
+          status: 'missed',
+          startedAt: call.createdAt,
+          endedAt: now,
+        })
         activeCalls.delete(callId)
       }
     }
@@ -156,6 +246,7 @@ const hasAnsweredCallForUser = username => {
   return false
 }
 const cleanupSocketFromCalls = (socket, user) => {
+  const now = Date.now()
   for (const [callId, call] of [...activeCalls.entries()]) {
     if (call.callerSocket === socket) {
       activeCalls.delete(callId)
@@ -166,11 +257,31 @@ const cleanupSocketFromCalls = (socket, user) => {
           if (s.readyState === 1) send(s, { type: 'call_end', from: call.callerUser, callId, reason: 'Caller disconnected' })
         }
       }
+      recordCallLog({
+        id: callId,
+        caller: call.callerUser,
+        callee: call.calleeUser,
+        mode: call.mode,
+        status: call.state === 'answered' ? 'completed' : 'missed',
+        startedAt: call.createdAt,
+        answeredAt: call.answeredAt,
+        endedAt: now,
+      })
     } else if (call.calleeSocket === socket) {
       activeCalls.delete(callId)
       if (call.callerSocket?.readyState === 1) {
         send(call.callerSocket, { type: 'call_end', from: call.calleeUser, callId, reason: 'Partner disconnected' })
       }
+      recordCallLog({
+        id: callId,
+        caller: call.callerUser,
+        callee: call.calleeUser,
+        mode: call.mode,
+        status: 'completed',
+        startedAt: call.createdAt,
+        answeredAt: call.answeredAt,
+        endedAt: now,
+      })
     } else if (call.ringingSockets.has(socket)) {
       call.ringingSockets.delete(socket)
       if (call.state === 'ringing' && call.ringingSockets.size === 0 && !isUserOnline(call.calleeUser)) {
@@ -178,6 +289,15 @@ const cleanupSocketFromCalls = (socket, user) => {
         if (call.callerSocket?.readyState === 1) {
           send(call.callerSocket, { type: 'call_end', from: user, callId, reason: 'Recipient went offline' })
         }
+        recordCallLog({
+          id: callId,
+          caller: call.callerUser,
+          callee: call.calleeUser,
+          mode: call.mode,
+          status: 'missed',
+          startedAt: call.createdAt,
+          endedAt: now,
+        })
       }
     }
   }
@@ -443,6 +563,23 @@ const profilesReady = (async () => {
     }
   } catch (err) {
     console.warn('Could not load scheduled messages from Google Drive:', err.message)
+  }
+  try {
+    const remoteLogs = await Promise.race([
+      drive.loadCallLogs(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Drive call logs load timed out')), 8000)),
+    ])
+    if (Array.isArray(remoteLogs)) {
+      const merged = new Map()
+      for (const item of callLogs) if (item?.id) merged.set(item.id, item)
+      for (const item of remoteLogs) if (item?.id) merged.set(item.id, item)
+      callLogs = Array.from(merged.values())
+        .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+        .slice(0, MAX_CALL_LOGS)
+      saveLocalCallLogs()
+    }
+  } catch (err) {
+    console.warn('Could not load call logs from Google Drive:', err.message)
   }
 })()
 
@@ -768,6 +905,31 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         sendJson(res, 502, { error: err.message || 'Failed to delete Watch_Together video' })
       }
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/call-logs') {
+      sendJson(res, 200, { logs: callLogs })
+      return
+    }
+
+    if (req.method === 'DELETE' && pathname === '/api/call-logs') {
+      callLogs = []
+      persistCallLogs()
+      broadcastAll({ type: 'call_logs_cleared' })
+      sendJson(res, 200, { ok: true })
+      return
+    }
+
+    if (req.method === 'DELETE' && pathname.startsWith('/api/call-logs/')) {
+      const id = decodeURIComponent(pathname.slice('/api/call-logs/'.length))
+      const before = callLogs.length
+      callLogs = callLogs.filter(x => x.id !== id)
+      if (callLogs.length !== before) {
+        persistCallLogs()
+        broadcastAll({ type: 'call_log_deleted', id })
+      }
+      sendJson(res, 200, { ok: true, id, deleted: callLogs.length !== before })
       return
     }
 
@@ -1683,16 +1845,20 @@ wss.on('connection', socket => {
 
       if (message.type === 'offer') {
         const callId = typeof message.callId === 'string' && message.callId ? message.callId.slice(0, 64) : crypto.randomUUID()
+        const callMode = message.mode === 'audio' ? 'audio' : 'video'
+        const now = Date.now()
         if (!isUserOnline(callee)) {
           sendPushToUser(callee, {
             title: profiles[user].displayName || user,
-            body: `Incoming ${message.mode === 'audio' ? 'audio' : 'video'} call`,
+            body: `Incoming ${callMode} call`,
             tag: 'pengiverse-call',
           }).catch(() => undefined)
+          recordCallLog({ id: callId, caller: user, callee, mode: callMode, status: 'missed', startedAt: now, endedAt: now })
           send(socket, { type: 'call_end', from: callee, callId, reason: 'Recipient is offline' })
           return
         }
         if (hasAnsweredCallForUser(callee)) {
+          recordCallLog({ id: callId, caller: user, callee, mode: callMode, status: 'busy', startedAt: now, endedAt: now })
           send(socket, { type: 'call_busy', from: callee, callId })
           return
         }
@@ -1704,11 +1870,13 @@ wss.on('connection', socket => {
           callerSocket: socket,
           calleeUser: callee,
           calleeSocket: null,
+          mode: callMode,
           state: 'ringing',
           ringingSockets,
           offerPayload,
           earlyIce: [],
-          createdAt: Date.now(),
+          createdAt: now,
+          answeredAt: 0,
         })
         for (const s of ringingSockets) send(s, offerPayload)
         send(socket, { type: 'call_ringing', from: callee, callId, devices: ringingSockets.size })
@@ -1729,6 +1897,7 @@ wss.on('connection', socket => {
         }
         call.state = 'answered'
         call.calleeSocket = socket
+        if (!call.answeredAt) call.answeredAt = Date.now()
         call.earlyIce = []
         call.offerPayload = null
         // Dismiss ringing on ALL other devices of this callee account
@@ -1743,6 +1912,7 @@ wss.on('connection', socket => {
           if (call.state === 'ringing') {
             call.state = 'answered'
             call.calleeSocket = socket
+            if (!call.answeredAt) call.answeredAt = Date.now()
             call.earlyIce = []
             call.offerPayload = null
             sendToUser(user, { type: 'call_answered_elsewhere', callId: call.callId, reason: 'Answered on another device' }, socket)
@@ -1779,6 +1949,7 @@ wss.on('connection', socket => {
 
       if (message.type === 'call_upgrade') {
         if (!call || call.state !== 'answered') return
+        if (message.mode === 'video') call.mode = 'video'
         const peerSock = socket === call.callerSocket ? call.calleeSocket : call.callerSocket
         if (peerSock?.readyState === 1) send(peerSock, { ...message, from: user, callId: call.callId })
         return
@@ -1790,6 +1961,15 @@ wss.on('connection', socket => {
           call.ringingSockets.delete(socket)
           if (call.ringingSockets.size === 0) {
             activeCalls.delete(call.callId)
+            recordCallLog({
+              id: call.callId,
+              caller: call.callerUser,
+              callee: call.calleeUser,
+              mode: call.mode,
+              status: 'declined',
+              startedAt: call.createdAt,
+              endedAt: Date.now(),
+            })
             send(call.callerSocket, { type: 'call_reject', from: user, callId: call.callId })
           }
         }
@@ -1802,6 +1982,15 @@ wss.on('connection', socket => {
           call.ringingSockets.delete(socket)
           if (call.ringingSockets.size === 0) {
             activeCalls.delete(call.callId)
+            recordCallLog({
+              id: call.callId,
+              caller: call.callerUser,
+              callee: call.calleeUser,
+              mode: call.mode,
+              status: 'busy',
+              startedAt: call.createdAt,
+              endedAt: Date.now(),
+            })
             send(call.callerSocket, { type: 'call_busy', from: user, callId: call.callId })
           }
         }
@@ -1815,11 +2004,43 @@ wss.on('connection', socket => {
           call.ringingSockets.delete(socket)
           if (call.ringingSockets.size === 0) {
             activeCalls.delete(call.callId)
+            recordCallLog({
+              id: call.callId,
+              caller: call.callerUser,
+              callee: call.calleeUser,
+              mode: call.mode,
+              status: 'declined',
+              startedAt: call.createdAt,
+              endedAt: Date.now(),
+            })
             send(call.callerSocket, { type: 'call_end', from: user, callId: call.callId, reason: message.reason || 'Call declined' })
           }
           return
         }
         activeCalls.delete(call.callId)
+        const endTs = Date.now()
+        if (call.state === 'answered') {
+          recordCallLog({
+            id: call.callId,
+            caller: call.callerUser,
+            callee: call.calleeUser,
+            mode: call.mode,
+            status: 'completed',
+            startedAt: call.createdAt,
+            answeredAt: call.answeredAt,
+            endedAt: endTs,
+          })
+        } else {
+          recordCallLog({
+            id: call.callId,
+            caller: call.callerUser,
+            callee: call.calleeUser,
+            mode: call.mode,
+            status: 'cancelled',
+            startedAt: call.createdAt,
+            endedAt: endTs,
+          })
+        }
         if (socket === call.callerSocket) {
           if (call.calleeSocket?.readyState === 1) {
             send(call.calleeSocket, { type: 'call_end', from: user, callId: call.callId, reason: message.reason })
