@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Bell, BellOff, Brush, CalendarHeart, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Bell, BellOff, Brush, CalendarHeart, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
 import {
   ACCENT_PRESETS,
   DISAPPEARING_OPTIONS,
@@ -327,6 +327,7 @@ function App() {
   const [draft, setDraft] = useState('')
   const [showEmoji, setShowEmoji] = useState(false)
   const [showMediaMenu, setShowMediaMenu] = useState(false)
+  const [showMobileMenu, setShowMobileMenu] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [driveEnabled, setDriveEnabled] = useState(false)
   const [partnerTyping, setPartnerTyping] = useState(false)
@@ -631,6 +632,7 @@ function App() {
       if (e.key === 'Escape') {
         setShowEmoji(false)
         setShowMediaMenu(false)
+        setShowMobileMenu(false)
         setReactionPickerId(null)
         setShowSearch(false)
         setShowDeviceSettings(false)
@@ -2915,6 +2917,13 @@ function App() {
           <p>Just You. Just Me. Just Us.</p>
         </section>
         <section className="login-card">
+          <div className="mobile-brand-header">
+            <div className="brand-mark small"><img src={`${import.meta.env.BASE_URL}pengiverse-192.png`} alt="PengiVerse" /></div>
+            <div>
+              <strong>Pengi<span>Verse</span></strong>
+              <p>Just You. Just Me. Just Us.</p>
+            </div>
+          </div>
           <div className="login-heading"><p>WELCOME BACK</p><h2>Sign in</h2></div>
           <form onSubmit={handleLogin}>
             <label>Username<input value={username} onChange={e => { setUsername(e.target.value); if (authError) setAuthError('') }} placeholder="Enter username" autoComplete="username" /></label>
@@ -2999,15 +3008,16 @@ function App() {
           </div>
           <div className="header-actions">
             <button aria-label="Search messages" title="Search (Ctrl+K)" className={showSearch ? 'active' : ''} onClick={() => { setShowSearch(v => !v); setSearchQuery('') }}><Search size={17} /></button>
-            <button aria-label="Watch Together" title="Watch Together" onClick={() => setShowWatch(true)}><Tv size={17} /></button>
-            <button aria-label="Mini-Games" title="Mini-Games" onClick={() => setShowGames(true)}><Gamepad2 size={17} /></button>
-            <button aria-label="Our Space" title="Our Space" onClick={() => setShowSpace(true)}><CalendarHeart size={17} /></button>
-            <button aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
-            <button aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
-            <button aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
+            <button className="desktop-only-action" aria-label="Watch Together" title="Watch Together" onClick={() => setShowWatch(true)}><Tv size={17} /></button>
+            <button className="desktop-only-action" aria-label="Mini-Games" title="Mini-Games" onClick={() => setShowGames(true)}><Gamepad2 size={17} /></button>
+            <button className="desktop-only-action" aria-label="Our Space" title="Our Space" onClick={() => setShowSpace(true)}><CalendarHeart size={17} /></button>
+            <button className="desktop-only-action" aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
+            <button className="desktop-only-action" aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
+            <button className="desktop-only-action" aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
             <button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={17} /></button>
             <button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={17} /></button>
-            <button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={17} /></button>
+            <button className="desktop-only-action" aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={17} /></button>
+            <button className={`mobile-more-button${showMobileMenu ? ' active' : ''}`} aria-label="More options" title="More options" aria-expanded={showMobileMenu} onClick={() => setShowMobileMenu(v => !v)}><MoreVertical size={18} /></button>
           </div>
         </header>
 
@@ -3340,6 +3350,43 @@ function App() {
           <button aria-label="Send message" title="Send message" className="send-button" onClick={sendMessage} disabled={!draft.trim()}><ArrowUp size={18} /></button>
         </footer>
       </section>
+
+      {showMobileMenu && (
+        <div className="mobile-menu-backdrop" role="dialog" aria-modal="true" aria-label="More actions" onClick={e => { if (e.target === e.currentTarget) setShowMobileMenu(false) }}>
+          <div className="mobile-menu-sheet">
+            <div className="settings-header">
+              <div className="mobile-sheet-title">
+                <div className="avatar small-avatar">{myInitial}</div>
+                <div>
+                  <strong>{myDisplayName}</strong>
+                  <p><span className="online-dot" /> PengiVerse Menu</p>
+                </div>
+              </div>
+              <button className="close-button" aria-label="Close menu" onClick={() => setShowMobileMenu(false)}><X size={18} /></button>
+            </div>
+            <div className="mobile-menu-grid">
+              <button type="button" onClick={() => { setShowMobileMenu(false); setShowWatch(true) }}><Tv size={19} /><span>Watch Together</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setShowGames(true) }}><Gamepad2 size={19} /><span>Mini-Games</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setShowSpace(true) }}><CalendarHeart size={19} /><span>Our Space</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setShowGallery(true) }}><Images size={19} /><span>Media Gallery</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setShowDoodle(true) }}><Brush size={19} /><span>Doodle Pad</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); openProfileSettings() }}><UserCog size={19} /><span>Settings</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setLockError(''); setIsLocked(true) }}><Lock size={19} /><span>Lock Chat</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setTheme(theme === 'dark' ? 'light' : 'dark') }}>{theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}<span>{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); exportHistory() }}><Upload size={19} /><span>Export Chat</span></button>
+              <button type="button" className="danger-item" onClick={() => { setShowMobileMenu(false); handleLogout() }}><LogOut size={19} /><span>Log Out</span></button>
+            </div>
+            {user.role === 'Administrator' && recordings.length > 0 && (
+              <div className="mobile-recordings-list">
+                <div className="section-title"><span>Recordings</span><span>{recordings.length}</span></div>
+                {recordings.map(recordingItem => (
+                  <a key={recordingItem.url} href={recordingItem.url} download={recordingItem.name}><Download size={15} /> {recordingItem.name}</a>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {showProfileSettings && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Account settings" onClick={e => { if (e.target === e.currentTarget) setShowProfileSettings(false) }}>

@@ -55,6 +55,7 @@ export function LinkPreviewCard({ url }: { url: string }) {
           src={`https://img.youtube.com/vi/${encodeURIComponent(ytId)}/hqdefault.jpg`}
           alt="YouTube preview"
           loading="lazy"
+          onError={e => { e.currentTarget.style.display = 'none' }}
         />
       )}
       <div className="link-preview-meta">
