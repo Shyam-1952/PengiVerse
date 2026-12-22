@@ -1,22 +1,27 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, Bell, BellOff, CalendarHeart, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Bell, BellOff, Brush, CalendarHeart, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
 import {
   ACCENT_PRESETS,
   DISAPPEARING_OPTIONS,
   QUICK_REACTIONS,
+  RINGTONE_OPTIONS,
   WALLPAPER_PRESETS,
   applyThemePreferences,
   deriveVaultPassphraseKey,
   formatDisappearingLabel,
   hashPin,
   isExpiredMessage,
+  loadFavorites,
   loadLocalPreferences,
   loadLockSettings,
+  loadRingtoneStyle,
   loadVaultPassphrase,
   notifyUser,
   requestNotificationPermission,
+  saveFavorites,
   saveLocalPreferences,
   saveLockSettings,
+  saveRingtoneStyle,
   saveVaultPassphrase,
   startRingtone,
   subscribeWebPush,
@@ -25,11 +30,24 @@ import {
   type PinnedMessageRef,
   type ReactionMap,
   type ReplyRef,
+  type RingtoneStyle,
   type UserPreferences,
   type WallpaperId,
 } from './enhancements'
 import { CallChatDrawer, LockOverlay, MediaGalleryDrawer, type DriveQuota } from './Overlays'
 import { SpaceDrawer, type SharedSpace } from './SpaceDrawer'
+import {
+  DoodlePadModal,
+  LinkPreviewCard,
+  MiniGamesModal,
+  WOULD_YOU_RATHER_PROMPTS,
+  WatchTogetherModal,
+  dateLabelFor,
+  extractFirstUrl,
+  getWinner,
+  type GameState,
+  type WatchSyncState,
+} from './FunSuite'
 import {
   FILE_CHUNK_SIZE,
   MEDIA_DB_MAX_BYTES,
@@ -334,6 +352,18 @@ function App() {
   const [vaultPassphraseDraft, setVaultPassphraseDraft] = useState('')
   const [vaultPassphraseActive, setVaultPassphraseActive] = useState(() => Boolean(loadVaultPassphrase()))
   const vaultPassphraseKeyRef = useRef<CryptoKey | null>(null)
+  const [ringtoneStyle, setRingtoneStyle] = useState<RingtoneStyle>(loadRingtoneStyle)
+  const [favorites, setFavorites] = useState<string[]>(loadFavorites)
+  const [favInput, setFavInput] = useState('')
+  const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav'>('emoji')
+  const [showWatch, setShowWatch] = useState(false)
+  const [watchState, setWatchState] = useState<WatchSyncState>({ url: '', playing: false, time: 0, seq: 0 })
+  const [showDoodle, setShowDoodle] = useState(false)
+  const [showGames, setShowGames] = useState(false)
+  const [gameState, setGameState] = useState<GameState>({ board: Array(9).fill(''), turn: 'Admin', scores: { Admin: 0, Penguin: 0 } })
+  const [promptIdx, setPromptIdx] = useState(0)
+  const [scrollUnread, setScrollUnread] = useState(0)
+  const shouldFollowRef = useRef(true)
   const [ringtoneMuted, setRingtoneMuted] = useState(false)
   const ringtoneStopRef = useRef<(() => void) | null>(null)
   const [callChatOpen, setCallChatOpen] = useState(false)
@@ -577,7 +607,7 @@ function App() {
   useEffect(() => {
     if (incomingCall && !ringtoneMuted) {
       ringtoneStopRef.current?.()
-      ringtoneStopRef.current = startRingtone()
+      ringtoneStopRef.current = startRingtone(ringtoneStyle, true)
       notifyUser('PengiVerse', `Incoming ${callMode} call`, 'pengiverse-call')
     } else {
       ringtoneStopRef.current?.()
@@ -587,7 +617,34 @@ function App() {
       ringtoneStopRef.current?.()
       ringtoneStopRef.current = null
     }
-  }, [incomingCall, ringtoneMuted, callMode])
+  }, [incomingCall, ringtoneMuted, callMode, ringtoneStyle])
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K for search, Escape closes any open modal/drawer
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (!user) return
+        e.preventDefault()
+        setShowSearch(v => !v)
+        return
+      }
+      if (e.key === 'Escape') {
+        setShowEmoji(false)
+        setShowMediaMenu(false)
+        setReactionPickerId(null)
+        setShowSearch(false)
+        setShowDeviceSettings(false)
+        setShowProfileSettings(false)
+        setShowGallery(false)
+        setShowSpace(false)
+        setShowWatch(false)
+        setShowDoodle(false)
+        setShowGames(false)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [user])
 
   useEffect(() => {
     if (!user || !lockSettings.idleMinutes) return
@@ -730,6 +787,7 @@ function App() {
         await saveLocalEncrypted(received, text)
         retriedDecryptIdsRef.current.delete(message.id)
         if (callActiveRef.current && !callChatOpenRef.current) setCallUnreadCount(c => c + 1)
+        if (!shouldFollowRef.current) setScrollUnread(c => c + 1)
         notifyUser(message.from, text, 'pengiverse-msg')
         return 'ok'
       } catch {
@@ -987,6 +1045,34 @@ function App() {
         }
         if (message.type === 'space_updated' && message.space) {
           setSpace({ notes: String(message.space.notes || ''), dates: Array.isArray(message.space.dates) ? message.space.dates : [] })
+        }
+        if (message.type === 'watch_sync') {
+          setWatchState(prev => ({
+            url: typeof message.url === 'string' ? message.url : prev.url,
+            playing: message.action === 'play' ? true : message.action === 'pause' ? false : message.action === 'load' ? false : prev.playing,
+            time: typeof message.time === 'number' ? message.time : prev.time,
+            seq: prev.seq + 1,
+          }))
+          if (message.action === 'load' && message.url) setShowWatch(true)
+          return
+        }
+        if (message.type === 'game_event') {
+          if (message.action === 'move' && Array.isArray(message.board)) {
+            setGameState({
+              board: message.board,
+              turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin',
+              scores: message.scores || { Admin: 0, Penguin: 0 },
+            })
+          } else if (message.action === 'reset') {
+            setGameState(prev => ({
+              board: Array(9).fill(''),
+              turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin',
+              scores: prev.scores,
+            }))
+          } else if (message.action === 'prompt' && typeof message.promptIdx === 'number') {
+            setPromptIdx(message.promptIdx)
+          }
+          return
         }
         if (message.type === 'typing') {
           setPartnerTyping(Boolean(message.active))
@@ -1773,6 +1859,109 @@ function App() {
     setProfileSuccess('Switched back to automatic encryption.')
   }
 
+  const handleWatchSync = (action: 'load' | 'play' | 'pause' | 'seek', payload: { url?: string; time?: number }) => {
+    setWatchState(prev => ({
+      url: payload.url !== undefined ? payload.url : prev.url,
+      playing: action === 'play' ? true : action === 'pause' ? false : action === 'load' ? false : prev.playing,
+      time: payload.time !== undefined ? payload.time : prev.time,
+      seq: prev.seq + 1,
+    }))
+    if (user && signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'watch_sync', to: partnerOfUser(user.username), action, ...payload }))
+    }
+  }
+
+  const handleGameMove = (index: number) => {
+    if (!user) return
+    const winner = getWinner(gameState.board)
+    if (winner || gameState.turn !== user.username || gameState.board[index]) return
+    const mark: 'X' | 'O' = user.username === 'Admin' ? 'X' : 'O'
+    const nextBoard = [...gameState.board]
+    nextBoard[index] = mark
+    const nextWinner = getWinner(nextBoard)
+    const nextScores = { ...gameState.scores }
+    if (nextWinner === 'X') nextScores.Admin += 1
+    if (nextWinner === 'O') nextScores.Penguin += 1
+    const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
+    const next: GameState = { board: nextBoard, turn: nextTurn, scores: nextScores }
+    setGameState(next)
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'move', ...next }))
+    }
+  }
+
+  const handleGameReset = () => {
+    if (!user) return
+    const nextTurn: AccountId = gameState.turn === 'Admin' ? 'Penguin' : 'Admin'
+    setGameState(prev => ({ board: Array(9).fill(''), turn: nextTurn, scores: prev.scores }))
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'reset', turn: nextTurn }))
+    }
+  }
+
+  const handleNextPrompt = () => {
+    const nextIdx = (promptIdx + 1) % WOULD_YOU_RATHER_PROMPTS.length
+    setPromptIdx(nextIdx)
+    if (user && signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'prompt', promptIdx: nextIdx }))
+    }
+  }
+
+  const handleRevokeOtherDevices = async () => {
+    if (!user || !sessionTokenRef.current || !apiBaseRef.current) return
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/sessions/revoke-others`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setProfileError(data.error || 'Could not sign out other devices.')
+        return
+      }
+      if (data.token) {
+        sessionTokenRef.current = data.token
+        saveSession({ username: user.username, role: user.role, token: data.token })
+      }
+      setProfileSuccess('All other devices have been signed out.')
+    } catch {
+      setProfileError('Network error while revoking other sessions.')
+    }
+  }
+
+  const handleDownloadFullBackup = async () => {
+    if (!sessionTokenRef.current || !apiBaseRef.current) return
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/backup`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+      if (!res.ok) {
+        setProfileError('Could not download backup.')
+        return
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `PengiVerse_backup_${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      setProfileSuccess('Full backup downloaded.')
+    } catch {
+      setProfileError('Network error while downloading backup.')
+    }
+  }
+
+  const sendDoodleBlob = async (blob: Blob) => {
+    await sendBlobTransfer(blob, { name: `doodle_${Date.now()}.png`, mimeType: 'image/png' })
+  }
+
+  const sendPromptToChat = (text: string) => {
+    setDraft(text)
+    setShowEmoji(false)
+    setShowMediaMenu(false)
+  }
+
   const updatePreference = async (patch: Partial<UserPreferences>) => {
     const next = { ...preferences, ...patch }
     setPreferences(next)
@@ -2394,7 +2583,7 @@ function App() {
       return
     }
     try {
-      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
       const displayTrack = display.getVideoTracks()[0]
       const sender = peer.getSenders().find(item => item.track?.kind === 'video')
       await sender?.replaceTrack(displayTrack)
@@ -2611,7 +2800,10 @@ function App() {
   const handleMessageScroll = () => {
     const element = messagesRef.current
     if (!element) return
-    setShouldFollowMessages(element.scrollHeight - element.scrollTop - element.clientHeight < 80)
+    const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 80
+    shouldFollowRef.current = atBottom
+    setShouldFollowMessages(atBottom)
+    if (atBottom) setScrollUnread(0)
   }
 
   useEffect(() => {
@@ -2767,6 +2959,8 @@ function App() {
           </div>
         )}
         <div className="sidebar-footer">
+          <button onClick={() => setShowWatch(true)} title="Watch Together" aria-label="Watch Together"><Tv size={16} /></button>
+          <button onClick={() => setShowGames(true)} title="Mini-Games" aria-label="Mini-Games"><Gamepad2 size={16} /></button>
           <button onClick={() => setShowSpace(true)} title="Our Space" aria-label="Our Space"><CalendarHeart size={16} /></button>
           <button onClick={() => setShowGallery(true)} title="Media gallery" aria-label="Media gallery"><Images size={16} /></button>
           <button onClick={() => { setLockError(''); setIsLocked(true) }} title="Lock chat" aria-label="Lock chat"><Lock size={16} /></button>
@@ -2804,7 +2998,9 @@ function App() {
             </div>
           </div>
           <div className="header-actions">
-            <button aria-label="Search messages" title="Search messages" className={showSearch ? 'active' : ''} onClick={() => { setShowSearch(v => !v); setSearchQuery('') }}><Search size={17} /></button>
+            <button aria-label="Search messages" title="Search (Ctrl+K)" className={showSearch ? 'active' : ''} onClick={() => { setShowSearch(v => !v); setSearchQuery('') }}><Search size={17} /></button>
+            <button aria-label="Watch Together" title="Watch Together" onClick={() => setShowWatch(true)}><Tv size={17} /></button>
+            <button aria-label="Mini-Games" title="Mini-Games" onClick={() => setShowGames(true)}><Gamepad2 size={17} /></button>
             <button aria-label="Our Space" title="Our Space" onClick={() => setShowSpace(true)}><CalendarHeart size={17} /></button>
             <button aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
             <button aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
@@ -2930,15 +3126,21 @@ function App() {
               Load earlier messages ({hiddenCount} more)
             </button>
           )}
-          {renderedMessages.map(message => {
+          {renderedMessages.map((message, idx) => {
             const mediaUrl = mediaUrls[message.id]
             const fileMeta = message.fileMeta
             const previewKind = fileMeta ? inferPreviewKind(fileMeta.mimeType, fileMeta.name) : 'file'
             const isTransferring = Boolean(message.transferDirection)
             const isMine = message.sender === user.username
             const reactionEntries = Object.entries(message.reactions ?? {}).filter(([, list]) => list.length > 0)
+            const dayLabel = dateLabelFor(message.sentAt)
+            const prevDayLabel = idx > 0 ? dateLabelFor(renderedMessages[idx - 1].sentAt) : ''
+            const showDateSep = Boolean(dayLabel && dayLabel !== prevDayLabel)
+            const firstUrl = !fileMeta && !message.deleted ? extractFirstUrl(message.text) : null
             return (
-              <div key={message.id} id={`msg-${message.id}`} className={`message-row ${isMine ? 'sent' : 'received'}`}>
+              <div key={message.id} className="msg-group-wrap">
+                {showDateSep && <div className="date-separator"><span>{dayLabel}</span></div>}
+              <div id={`msg-${message.id}`} className={`message-row ${isMine ? 'sent' : 'received'}`}>
                 {!isMine && <div className="message-avatar">{((profiles[message.sender] || message.sender)[0] || '?').toUpperCase()}</div>}
                 <div className="message-content">
                   <div className="bubble-wrap">
@@ -3009,7 +3211,10 @@ function App() {
                               )}
                             </div>
                           ) : (
-                            message.text
+                            <>
+                              {message.text}
+                              {firstUrl && <LinkPreviewCard url={firstUrl} />}
+                            </>
                           )}
                         </>
                       )}
@@ -3042,11 +3247,27 @@ function App() {
                   </div>
                 </div>
               </div>
+              </div>
             )
           })}
           {partnerTyping && <div className="typing-indicator"><span>{partnerDisplayName} is typing…</span></div>}
           <div ref={endRef} />
         </div>
+
+        {!shouldFollowMessages && !callActive && (
+          <button
+            type="button"
+            className="jump-bottom-btn"
+            aria-label="Jump to latest messages"
+            onClick={() => {
+              endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+              setScrollUnread(0)
+            }}
+          >
+            <ArrowDown size={16} />
+            {scrollUnread > 0 && <span className="unread-dot">{scrollUnread}</span>}
+          </button>
+        )}
 
         {(replyTarget || editingMessageId) && !callActive && (
           <div className="composer-banner">
@@ -3059,7 +3280,42 @@ function App() {
         )}
 
         <footer className="composer">
-          {showEmoji && <div className="emoji-picker">{['😀','😂','🥰','😍','😎','🤍','🔥','✨','👍','🎉','🚀','🔒'].map(emoji => <button key={emoji} onClick={() => { handleDraftChange(draft + emoji); setShowEmoji(false) }}>{emoji}</button>)}</div>}
+          {showEmoji && (
+            <div className="emoji-picker fav-picker">
+              <div className="emoji-tabs">
+                <button type="button" className={emojiTab === 'emoji' ? 'active' : ''} onClick={() => setEmojiTab('emoji')}>Emoji</button>
+                <button type="button" className={emojiTab === 'fav' ? 'active' : ''} onClick={() => setEmojiTab('fav')}>Favorites</button>
+              </div>
+              {emojiTab === 'emoji' ? (
+                <div className="emoji-grid">
+                  {['😀','😂','🥰','😍','😎','🤍','💜','🔥','✨','👍','🎉','🚀','🔒','😭','🥺','❤️','😘','🤗'].map(emoji => (
+                    <button key={emoji} type="button" onClick={() => { handleDraftChange(draft + emoji); setShowEmoji(false) }}>{emoji}</button>
+                  ))}
+                </div>
+              ) : (
+                <div className="fav-list">
+                  {favorites.map(fav => (
+                    <div key={fav} className="fav-row">
+                      <button type="button" className="fav-insert" onClick={() => { handleDraftChange(draft ? `${draft} ${fav}` : fav); setShowEmoji(false) }}>{fav}</button>
+                      <button type="button" className="fav-del" aria-label="Remove favorite" onClick={() => { const next = favorites.filter(x => x !== fav); setFavorites(next); saveFavorites(next) }}><X size={12} /></button>
+                    </div>
+                  ))}
+                  <form className="fav-add" onSubmit={e => {
+                    e.preventDefault()
+                    const v = favInput.trim()
+                    if (!v || favorites.includes(v)) return
+                    const next = [...favorites, v]
+                    setFavorites(next)
+                    saveFavorites(next)
+                    setFavInput('')
+                  }}>
+                    <input value={favInput} onChange={e => setFavInput(e.target.value)} placeholder="Save phrase…" maxLength={40} />
+                    <button type="submit" aria-label="Save favorite"><Plus size={13} /></button>
+                  </form>
+                </div>
+              )}
+            </div>
+          )}
           {showMediaMenu && (
             <div className="media-menu" role="menu" aria-label="Send media options">
               <button type="button" role="menuitem" onClick={() => fileInputRef.current?.click()}>
@@ -3069,6 +3325,10 @@ function App() {
               <button type="button" role="menuitem" onClick={() => folderInputRef.current?.click()}>
                 <div className="media-menu-icon"><FolderUp size={18} /></div>
                 <div><strong>Send folder</strong><span>Any folder (packed as .zip)</span></div>
+              </button>
+              <button type="button" role="menuitem" onClick={() => { setShowMediaMenu(false); setShowDoodle(true) }}>
+                <div className="media-menu-icon"><Brush size={18} /></div>
+                <div><strong>Draw a doodle</strong><span>Sketch &amp; send as encrypted image</span></div>
               </button>
             </div>
           )}
@@ -3250,6 +3510,23 @@ function App() {
                   </div>
                 </div>
                 <div className="setting-group">
+                  <label htmlFor="pref-ringtone">Incoming call ringtone</label>
+                  <div className="pin-row">
+                    <select
+                      id="pref-ringtone"
+                      value={ringtoneStyle}
+                      onChange={e => {
+                        const s = e.target.value as RingtoneStyle
+                        setRingtoneStyle(s)
+                        saveRingtoneStyle(s)
+                      }}
+                    >
+                      {RINGTONE_OPTIONS.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
+                    </select>
+                    <button type="button" className="secondary-button" onClick={() => startRingtone(ringtoneStyle, false)}>Preview</button>
+                  </div>
+                </div>
+                <div className="setting-group">
                   <label>Notifications &amp; Push</label>
                   <button
                     type="button"
@@ -3268,10 +3545,49 @@ function App() {
                     {pushStatus === 'subscribed' ? <><Bell size={15} /> Background Web Push enabled</> : notifState === 'granted' ? <><Bell size={15} /> Browser alerts enabled</> : notifState === 'denied' ? <><BellOff size={15} /> Blocked in browser settings</> : notifState === 'unsupported' ? 'Not supported in this browser' : <><Bell size={15} /> Enable alerts &amp; Web Push</>}
                   </button>
                 </div>
+                <div className="profile-divider" />
+                <div className="account-actions-row">
+                  <button type="button" className="secondary-button" onClick={handleRevokeOtherDevices}>
+                    <LogOut size={14} /> Log out other devices
+                  </button>
+                  <button type="button" className="secondary-button" onClick={handleDownloadFullBackup}>
+                    <Download size={14} /> Full backup
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </div>
+      )}
+
+      {showWatch && (
+        <WatchTogetherModal
+          state={watchState}
+          onSync={handleWatchSync}
+          onClose={() => setShowWatch(false)}
+        />
+      )}
+
+      {showDoodle && (
+        <DoodlePadModal
+          onSend={sendDoodleBlob}
+          onClose={() => setShowDoodle(false)}
+        />
+      )}
+
+      {showGames && (
+        <MiniGamesModal
+          myId={user.username}
+          myName={myDisplayName}
+          partnerName={partnerDisplayName}
+          game={gameState}
+          promptIdx={promptIdx}
+          onMove={handleGameMove}
+          onReset={handleGameReset}
+          onNextPrompt={handleNextPrompt}
+          onSendPrompt={sendPromptToChat}
+          onClose={() => setShowGames(false)}
+        />
       )}
 
       {showSpace && (

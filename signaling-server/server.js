@@ -434,6 +434,48 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
+    if (req.method === 'POST' && pathname === '/api/sessions/revoke-others') {
+      const accountId = session.user
+      const prevChangedAt = profiles[accountId].passwordChangedAt || 0
+      profiles[accountId] = {
+        ...profiles[accountId],
+        passwordChangedAt: Math.max(Date.now(), prevChangedAt + 1),
+        updatedAt: Date.now(),
+      }
+      saveLocalProfiles()
+      if (drive.isEnabled()) {
+        drive.saveProfiles(profiles).catch(err => console.error('Drive revoke save failed:', err.message))
+      }
+      const token = createSessionToken(accountId, session.role)
+      sendJson(res, 200, { ok: true, token })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/backup') {
+      try {
+        const messages = drive.isEnabled() ? await drive.loadMessages() : []
+        const backup = {
+          version: 1,
+          app: 'PengiVerse',
+          exportedAt: new Date().toISOString(),
+          profiles: publicProfiles(),
+          settings: publicSettings(),
+          space: profiles._space,
+          messages,
+        }
+        const body = JSON.stringify(backup, null, 2)
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="PengiVerse_backup_${new Date().toISOString().slice(0, 10)}.json"`,
+          'Content-Length': String(Buffer.byteLength(body)),
+        })
+        res.end(body)
+      } catch (err) {
+        sendJson(res, 502, { error: err.message || 'Failed to build backup' })
+      }
+      return
+    }
+
     if (req.method === 'GET' && pathname === '/api/drive/quota') {
       if (!drive.isEnabled()) {
         sendJson(res, 200, { enabled: false, quota: null })
@@ -936,6 +978,12 @@ wss.on('connection', socket => {
     if (message.type === 'typing') {
       const destination = users.get(partnerOf(user))
       if (destination) send(destination, { type: 'typing', from: user, active: Boolean(message.active) })
+      return
+    }
+
+    if (message.type === 'watch_sync' || message.type === 'game_event') {
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { ...message, from: user, to: partnerOf(user) })
       return
     }
 

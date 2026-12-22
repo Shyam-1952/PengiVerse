@@ -139,43 +139,106 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   }
 }
 
+export type RingtoneStyle = 'chime' | 'marimba' | 'bell' | 'pulse' | 'silent'
+
+export const RINGTONE_OPTIONS: { id: RingtoneStyle; label: string }[] = [
+  { id: 'chime', label: 'Warm Chime' },
+  { id: 'marimba', label: 'Marimba' },
+  { id: 'bell', label: 'Soft Bell' },
+  { id: 'pulse', label: 'Gentle Pulse' },
+  { id: 'silent', label: 'Silent (vibrate only)' },
+]
+
+const RINGTONE_KEY = 'pengiverse-ringtone'
+const FAVORITES_KEY = 'pengiverse-favorites'
+
+export const DEFAULT_FAVORITES = ['Miss you ❤️', 'On my way!', 'Call me?', 'Goodnight ✨', 'Good morning ☀️', 'Love you 💜']
+
+export function loadRingtoneStyle(): RingtoneStyle {
+  try {
+    const raw = localStorage.getItem(RINGTONE_KEY)
+    if (RINGTONE_OPTIONS.some(o => o.id === raw)) return raw as RingtoneStyle
+    return 'chime'
+  } catch {
+    return 'chime'
+  }
+}
+
+export function saveRingtoneStyle(style: RingtoneStyle) {
+  try { localStorage.setItem(RINGTONE_KEY, style) } catch { /* ignore */ }
+}
+
+export function loadFavorites(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_KEY)
+    if (!raw) return DEFAULT_FAVORITES
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 30) : DEFAULT_FAVORITES
+  } catch {
+    return DEFAULT_FAVORITES
+  }
+}
+
+export function saveFavorites(list: string[]) {
+  try { localStorage.setItem(FAVORITES_KEY, JSON.stringify(list.slice(0, 30))) } catch { /* ignore */ }
+}
+
 /**
  * Plays a gentle synthesized incoming-call ringtone using Web Audio API (no external MP3 needed).
  * Returns a stop() function.
  */
-export function startRingtone(): () => void {
+export function startRingtone(style: RingtoneStyle = 'chime', loop = true): () => void {
   let stopped = false
   let timer: number | null = null
   let ctx: AudioContext | null = null
 
-  const playChime = () => {
+  const vibrate = () => {
+    try { navigator.vibrate?.([220, 120, 220]) } catch { /* unsupported */ }
+  }
+
+  const playPattern = () => {
     if (stopped) return
+    vibrate()
+    if (style === 'silent') return
     try {
       if (!ctx) ctx = new (window.AudioContext || (window as any).webkitAudioContext)()
       if (ctx.state === 'suspended') ctx.resume().catch(() => undefined)
       const now = ctx.currentTime
-      const playTone = (freq: number, startOffset: number, duration: number) => {
+      const playTone = (freq: number, startOffset: number, duration: number, type: OscillatorType = 'sine', peak = 0.11) => {
         if (!ctx) return
         const osc = ctx.createOscillator()
         const gain = ctx.createGain()
-        osc.type = 'sine'
+        osc.type = type
         osc.frequency.setValueAtTime(freq, now + startOffset)
         gain.gain.setValueAtTime(0.0001, now + startOffset)
-        gain.gain.exponentialRampToValueAtTime(0.11, now + startOffset + 0.03)
+        gain.gain.exponentialRampToValueAtTime(peak, now + startOffset + 0.025)
         gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration)
         osc.connect(gain)
         gain.connect(ctx.destination)
         osc.start(now + startOffset)
-        osc.stop(now + startOffset + duration + 0.02)
+        osc.stop(now + startOffset + duration + 0.03)
       }
-      playTone(523.25, 0, 0.28) // C5
-      playTone(659.25, 0.18, 0.34) // E5
-      playTone(783.99, 0.36, 0.42) // G5
+      if (style === 'marimba') {
+        playTone(440, 0, 0.18, 'triangle', 0.13)
+        playTone(554.37, 0.13, 0.18, 'triangle', 0.12)
+        playTone(659.25, 0.26, 0.22, 'triangle', 0.11)
+        playTone(880, 0.4, 0.35, 'triangle', 0.09)
+      } else if (style === 'bell') {
+        playTone(880, 0, 0.65, 'sine', 0.09)
+        playTone(1318.5, 0.02, 0.55, 'sine', 0.04)
+      } else if (style === 'pulse') {
+        playTone(392, 0, 0.22, 'sine', 0.1)
+        playTone(493.88, 0.28, 0.28, 'sine', 0.1)
+      } else {
+        playTone(523.25, 0, 0.28)
+        playTone(659.25, 0.18, 0.34)
+        playTone(783.99, 0.36, 0.42)
+      }
     } catch { /* autoplay blocked until interaction */ }
   }
 
-  playChime()
-  timer = window.setInterval(playChime, 2600)
+  playPattern()
+  if (loop) timer = window.setInterval(playPattern, 2600)
 
   return () => {
     stopped = true
@@ -184,6 +247,7 @@ export function startRingtone(): () => void {
       ctx.close().catch(() => undefined)
       ctx = null
     }
+    try { navigator.vibrate?.(0) } catch { /* ignore */ }
   }
 }
 
