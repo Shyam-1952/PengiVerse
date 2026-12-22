@@ -898,6 +898,31 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
+    if (req.method === 'POST' && pathname === '/api/sessions/logout-all') {
+      const accountId = session.user
+      const prevChangedAt = profiles[accountId].passwordChangedAt || 0
+      profiles[accountId] = {
+        ...profiles[accountId],
+        passwordChangedAt: Math.max(Date.now(), prevChangedAt + 1),
+        lastSeenAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      saveLocalProfiles()
+      if (drive.isEnabled()) {
+        drive.saveProfiles(profiles).catch(err => console.error('Drive logout-all save failed:', err.message))
+      }
+      const activeSockets = [...getSockets(accountId)]
+      for (const s of activeSockets) {
+        send(s, { type: 'force_logout', reason: 'Logged out from all devices' })
+        removeUserSocket(accountId, s)
+        cleanupSocketFromCalls(s, accountId)
+        try { s.close(4002, 'Logged out from all devices') } catch { /* ignore */ }
+      }
+      sendToUser(partnerOf(accountId), { type: 'presence', user: accountId, online: false, profiles: publicProfiles() })
+      sendJson(res, 200, { ok: true, disconnected: activeSockets.length })
+      return
+    }
+
     if (req.method === 'GET' && pathname === '/api/backup') {
       try {
         const messages = drive.isEnabled() ? await drive.loadMessages() : []
@@ -1365,12 +1390,36 @@ wss.on('connection', socket => {
 
     if (message.type === 'logout') {
       if (user) {
-        removeUserSocket(user, socket)
-        cleanupSocketFromCalls(socket, user)
-        profiles[user].lastSeenAt = Date.now()
-        saveLocalProfiles()
-        if (!isUserOnline(user)) {
+        if (message.allDevices === true) {
+          const prevChangedAt = profiles[user].passwordChangedAt || 0
+          profiles[user] = {
+            ...profiles[user],
+            passwordChangedAt: Math.max(Date.now(), prevChangedAt + 1),
+            lastSeenAt: Date.now(),
+            updatedAt: Date.now(),
+          }
+          saveLocalProfiles()
+          if (drive.isEnabled()) {
+            drive.saveProfiles(profiles).catch(err => console.error('Drive logout-all save failed:', err.message))
+          }
+          const activeSockets = [...getSockets(user)]
+          for (const s of activeSockets) {
+            if (s !== socket) send(s, { type: 'force_logout', reason: 'Logged out from all devices' })
+            removeUserSocket(user, s)
+            cleanupSocketFromCalls(s, user)
+            if (s !== socket) {
+              try { s.close(4002, 'Logged out from all devices') } catch { /* ignore */ }
+            }
+          }
           sendToUser(partnerOf(user), { type: 'presence', user, online: false, profiles: publicProfiles() })
+        } else {
+          removeUserSocket(user, socket)
+          cleanupSocketFromCalls(socket, user)
+          profiles[user].lastSeenAt = Date.now()
+          saveLocalProfiles()
+          if (!isUserOnline(user)) {
+            sendToUser(partnerOf(user), { type: 'presence', user, online: false, profiles: publicProfiles() })
+          }
         }
       }
       user = null

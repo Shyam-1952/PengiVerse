@@ -455,6 +455,7 @@ function App() {
   const [favInput, setFavInput] = useState('')
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav' | 'sticker'>('emoji')
   const [showWatch, setShowWatch] = useState(false)
+  const [showLogoutModal, setShowLogoutModal] = useState(false)
   const [watchState, setWatchState] = useState<WatchSyncState>({ url: '', playing: false, time: 0, seq: 0 })
   const [watchDriveVideos, setWatchDriveVideos] = useState<WatchDriveVideo[]>([])
   const [watchDriveLoading, setWatchDriveLoading] = useState(false)
@@ -773,6 +774,7 @@ function App() {
         setShowGallery(false)
         setShowSpace(false)
         setShowWatch(false)
+        setShowLogoutModal(false)
         setShowDoodle(false)
         setShowGames(false)
         setShowMoodPicker(false)
@@ -1487,6 +1489,11 @@ function App() {
           }))
           return
         }
+        if (message.type === 'force_logout') {
+          disposed = true
+          handleLogout(false, { skipServer: true, notice: message.reason || 'Logged out from all devices.' })
+          return
+        }
         if (message.type === 'auth_error') {
           disposed = true
           clearSession()
@@ -1998,14 +2005,25 @@ function App() {
     }
   }
 
-  const handleLogout = () => {
+  const handleLogout = (allDevices = false, options?: { skipServer?: boolean; notice?: string }) => {
+    setShowLogoutModal(false)
     if (callActive || peerRef.current) {
       endCallRef.current(true, 'Call ended')
     }
     const oldSocket = signalingRef.current
     signalingRef.current = null
-    if (oldSocket?.readyState === WebSocket.OPEN) {
-      oldSocket.send(JSON.stringify({ type: 'logout' }))
+    const activeToken = sessionTokenRef.current
+    const activeApiBase = apiBaseRef.current
+    if (!options?.skipServer) {
+      if (allDevices && activeToken && activeApiBase) {
+        fetch(`${activeApiBase}/api/sessions/logout-all`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${activeToken}` },
+        }).catch(() => undefined)
+      }
+      if (oldSocket?.readyState === WebSocket.OPEN) {
+        oldSocket.send(JSON.stringify({ type: 'logout', ...(allDevices ? { allDevices: true } : {}) }))
+      }
     }
     clearSession()
     sessionTokenRef.current = ''
@@ -2062,7 +2080,7 @@ function App() {
     setNewPasswordInput('')
     setConfirmPasswordInput('')
     setDeliveryError('')
-    setAuthError('')
+    setAuthError(options?.notice || '')
     setSigningIn(false)
     setPendingLogin(null)
     setUsername('')
@@ -4338,7 +4356,7 @@ function App() {
           <button onClick={exportHistory} title="Export chat" aria-label="Export chat"><Upload size={16} /></button>
           <label title="Import chat" aria-label="Import chat"><History size={16} /><input type="file" accept="application/json" onChange={importHistory} /></label>
           <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme" aria-label="Toggle theme">{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
-          <button onClick={handleLogout} title="Log out" aria-label="Log out"><LogOut size={16} /></button>
+          <button onClick={() => setShowLogoutModal(true)} title="Log out" aria-label="Log out"><LogOut size={16} /></button>
         </div>
       </aside>
 
@@ -4383,7 +4401,7 @@ function App() {
             <button className="desktop-only-action" aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
             <button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={17} /></button>
             <button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={17} /></button>
-            <button className="desktop-only-action" aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={17} /></button>
+            <button className="desktop-only-action" aria-label="Log out" title="Log out" onClick={() => setShowLogoutModal(true)}><LogOut size={17} /></button>
             <button className={`mobile-more-button${showMobileMenu ? ' active' : ''}`} aria-label="More options" title="More options" aria-expanded={showMobileMenu} onClick={() => setShowMobileMenu(v => !v)}><MoreVertical size={18} /></button>
           </div>
         </header>
@@ -4953,7 +4971,7 @@ function App() {
               <button type="button" onClick={() => { setShowMobileMenu(false); setShowChangelog(true); setUnseenChangelog(false); markChangelogSeen() }}><Sparkles size={19} /><span>What&apos;s New{unseenChangelog ? ' ●' : ''}</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); exportHistory() }}><Upload size={19} /><span>Export Chat</span></button>
               <label className="mobile-menu-label"><History size={19} /><span>Import Chat</span><input type="file" accept="application/json" style={{ display: 'none' }} onChange={e => { setShowMobileMenu(false); importHistory(e) }} /></label>
-              <button type="button" className="danger-item" onClick={() => { setShowMobileMenu(false); handleLogout() }}><LogOut size={19} /><span>Log Out</span></button>
+              <button type="button" className="danger-item" onClick={() => { setShowMobileMenu(false); setShowLogoutModal(true) }}><LogOut size={19} /><span>Log Out</span></button>
             </div>
             {user.role === 'Administrator' && recordings.length > 0 && (
               <div className="mobile-recordings-list">
@@ -5380,6 +5398,28 @@ function App() {
           error={lockError}
           onUnlock={handleUnlock}
         />
+      )}
+
+      {showLogoutModal && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Log out" onClick={e => { if (e.target === e.currentTarget) setShowLogoutModal(false) }}>
+          <div className="gallery-panel logout-modal-panel">
+            <div className="settings-header">
+              <h2><LogOut size={17} className="inline-icon" /> Log out</h2>
+              <button type="button" className="close-button" aria-label="Close log out dialog" onClick={() => setShowLogoutModal(false)}><X size={18} /></button>
+            </div>
+            <div className="settings-content logout-modal-body">
+              <p className="logout-modal-desc">Choose where you want to sign out of <strong>{myDisplayName}</strong>.</p>
+              <button type="button" className="primary-button logout-choice-btn" onClick={() => handleLogout(false)}>
+                <LogOut size={16} /> Log out from this device
+              </button>
+              <button type="button" className="danger-button logout-choice-btn" onClick={() => handleLogout(true)}>
+                <LogOut size={16} /> Log out from all devices
+              </button>
+              <span className="logout-modal-note">Logging out from all devices signs out your PC, phone, and every browser tab immediately.</span>
+              <button type="button" className="secondary-button" onClick={() => setShowLogoutModal(false)}>Cancel</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {showDeviceSettings && (
