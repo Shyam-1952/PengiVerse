@@ -190,3 +190,76 @@ export function startRingtone(): () => void {
 export function isExpiredMessage(expiresAt?: number, now = Date.now()): boolean {
   return typeof expiresAt === 'number' && expiresAt > 0 && expiresAt <= now
 }
+
+export type PinnedMessageRef = {
+  id: string
+  sender: 'Admin' | 'Penguin'
+  preview: string
+  isMedia?: boolean
+  pinnedAt: number
+}
+
+const VAULT_PASSPHRASE_KEY = 'pengiverse-vault-passphrase'
+
+export function loadVaultPassphrase(): string {
+  try {
+    return localStorage.getItem(VAULT_PASSPHRASE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function saveVaultPassphrase(passphrase: string) {
+  try {
+    if (passphrase) localStorage.setItem(VAULT_PASSPHRASE_KEY, passphrase)
+    else localStorage.removeItem(VAULT_PASSPHRASE_KEY)
+  } catch { /* storage unavailable */ }
+}
+
+export async function deriveVaultPassphraseKey(passphrase: string): Promise<CryptoKey> {
+  const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey'])
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: new TextEncoder().encode('pengiverse-zk-vault-v1'), iterations: 150000, hash: 'SHA-256' },
+    mat,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  )
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4)
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/')
+  const rawData = atob(base64)
+  const out = new Uint8Array(rawData.length)
+  for (let i = 0; i < rawData.length; i += 1) out[i] = rawData.charCodeAt(i)
+  return out
+}
+
+export async function subscribeWebPush(apiBase: string, token: string): Promise<'subscribed' | 'unavailable' | 'denied'> {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return 'unavailable'
+  const perm = await requestNotificationPermission()
+  if (perm !== 'granted') return 'denied'
+  try {
+    const keyRes = await fetch(`${apiBase}/api/push/public-key`, { headers: { Authorization: `Bearer ${token}` } })
+    if (!keyRes.ok) return 'unavailable'
+    const keyData = await keyRes.json() as { enabled?: boolean; publicKey?: string }
+    if (!keyData.enabled || !keyData.publicKey) return 'unavailable'
+    const reg = await navigator.serviceWorker.ready
+    let sub = await reg.pushManager.getSubscription()
+    if (!sub) {
+      const appKey = urlBase64ToUint8Array(keyData.publicKey)
+      const buf = new Uint8Array(appKey.byteLength)
+      buf.set(appKey)
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: buf })
+    }
+    const saveRes = await fetch(`${apiBase}/api/push/subscribe`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(sub.toJSON()),
+    })
+    return saveRes.ok ? 'subscribed' : 'unavailable'
+  } catch {
+    return 'unavailable'
+  }
+}

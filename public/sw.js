@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pengiverse-shell-v2'
+const CACHE_NAME = 'pengiverse-shell-v3'
 const APP_SHELL = [
   '/PengiVerse/',
   '/PengiVerse/index.html',
@@ -6,6 +6,7 @@ const APP_SHELL = [
   '/PengiVerse/pengiverse-192.png',
   '/PengiVerse/pengiverse-logo.png',
   '/PengiVerse/manifest.webmanifest',
+  '/PengiVerse/privacy.html',
 ]
 
 self.addEventListener('install', event => {
@@ -41,6 +42,21 @@ self.addEventListener('fetch', event => {
         return res
       })
       .catch(() => caches.match(req).then(hit => hit || caches.match('/PengiVerse/index.html'))),
+  )
+})
+
+self.addEventListener('push', event => {
+  let payload = { title: 'PengiVerse', body: 'New encrypted activity', tag: 'pengiverse' }
+  try {
+    if (event.data) payload = { ...payload, ...event.data.json() }
+  } catch { /* ignore invalid push json */ }
+  event.waitUntil(
+    self.registration.showNotification(payload.title || 'PengiVerse', {
+      body: payload.body || 'New encrypted message',
+      icon: '/PengiVerse/pengiverse-192.png',
+      badge: '/PengiVerse/favicon.png',
+      tag: payload.tag || 'pengiverse',
+    }),
   )
 })
 

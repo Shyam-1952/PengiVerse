@@ -1,7 +1,10 @@
 {
-  "name": "for-us-vc-signaling",
+  "name": "pengiverse-signaling",
   "private": true,
   "type": "module",
   "scripts": { "start": "node server.js" },
-  "dependencies": { "ws": "latest" }
+  "dependencies": {
+    "web-push": "^3.6.7",
+    "ws": "latest"
+  }
 }

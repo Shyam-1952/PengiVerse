@@ -1,10 +1,37 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { DriveStorage, sanitizeMediaId } from './drive.js'
+
+let webPush = null
+const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || ''
+const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY || ''
+const vapidSubject = process.env.VAPID_SUBJECT || 'mailto:pengiverse@example.com'
+let pushEnabled = false
+if (vapidPublicKey && vapidPrivateKey) {
+  import('web-push')
+    .then(mod => {
+      webPush = mod.default || mod
+      webPush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey)
+      pushEnabled = true
+    })
+    .catch(err => console.warn('Web Push disabled:', err.message))
+}
+
+const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean)
+const ALLOWED_ORIGIN_EXACT = new Set(['https://shyam-1952.github.io', ...extraOrigins])
+const isAllowedOrigin = origin => {
+  if (!origin) return true
+  if (ALLOWED_ORIGIN_EXACT.has(origin)) return true
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const LOCAL_PROFILES_PATH = process.env.LOCAL_PROFILES_PATH || path.join(__dirname, 'data', 'profiles.json')
@@ -89,7 +116,37 @@ const sanitizeDisplayName = raw => {
 const profiles = {
   Admin: defaultProfile('Admin'),
   Penguin: defaultProfile('Penguin'),
-  _settings: { disappearingMs: 0 },
+  _settings: { disappearingMs: 0, pinnedMessage: null },
+  _space: { notes: '', dates: [] },
+  _push: { Admin: [], Penguin: [] },
+}
+
+const sanitizePinnedMessage = raw => {
+  if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id) return null
+  return {
+    id: raw.id.slice(0, 128),
+    sender: raw.sender === 'Admin' ? 'Admin' : 'Penguin',
+    preview: String(raw.preview || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 160),
+    isMedia: Boolean(raw.isMedia),
+    pinnedAt: typeof raw.pinnedAt === 'number' ? raw.pinnedAt : Date.now(),
+  }
+}
+
+const sanitizeSpace = raw => {
+  if (!raw || typeof raw !== 'object') return { notes: '', dates: [] }
+  const notes = typeof raw.notes === 'string' ? raw.notes.slice(0, 10000) : ''
+  const dates = Array.isArray(raw.dates)
+    ? raw.dates
+        .filter(d => d && typeof d.id === 'string' && typeof d.title === 'string' && typeof d.date === 'string')
+        .slice(0, 100)
+        .map(d => ({
+          id: d.id.slice(0, 64),
+          title: d.title.trim().slice(0, 80),
+          date: d.date.slice(0, 20),
+          emoji: typeof d.emoji === 'string' ? d.emoji.slice(0, 8) : '✨',
+        }))
+    : []
+  return { notes, dates }
 }
 
 const applyStoredProfiles = raw => {
@@ -116,6 +173,19 @@ const applyStoredProfiles = raw => {
   if (raw._settings && typeof raw._settings === 'object') {
     const ms = Number(raw._settings.disappearingMs)
     if (ALLOWED_DISAPPEARING_MS.has(ms)) profiles._settings.disappearingMs = ms
+    if (Object.prototype.hasOwnProperty.call(raw._settings, 'pinnedMessage')) {
+      profiles._settings.pinnedMessage = sanitizePinnedMessage(raw._settings.pinnedMessage)
+    }
+  }
+  if (raw._space && typeof raw._space === 'object') {
+    profiles._space = sanitizeSpace(raw._space)
+  }
+  if (raw._push && typeof raw._push === 'object') {
+    for (const id of ACCOUNT_IDS) {
+      if (Array.isArray(raw._push[id])) {
+        profiles._push[id] = raw._push[id].filter(s => s && typeof s.endpoint === 'string').slice(-10)
+      }
+    }
   }
 }
 
@@ -173,11 +243,38 @@ const publicProfiles = () => ({
 
 const publicSettings = () => ({
   disappearingMs: profiles._settings?.disappearingMs || 0,
+  pinnedMessage: profiles._settings?.pinnedMessage || null,
 })
 
 const broadcastSettings = () => {
   const payload = { type: 'settings_updated', settings: publicSettings() }
   for (const sock of users.values()) send(sock, payload)
+}
+
+const broadcastSpace = () => {
+  const payload = { type: 'space_updated', space: profiles._space }
+  for (const sock of users.values()) send(sock, payload)
+}
+
+const sendPushToUser = async (targetUser, payload) => {
+  if (!pushEnabled || !webPush) return
+  const subs = profiles._push?.[targetUser] || []
+  if (!subs.length) return
+  const body = JSON.stringify(payload)
+  const kept = []
+  for (const sub of subs) {
+    try {
+      await webPush.sendNotification(sub, body)
+      kept.push(sub)
+    } catch (err) {
+      if (err?.statusCode !== 404 && err?.statusCode !== 410) kept.push(sub)
+    }
+  }
+  if (kept.length !== subs.length) {
+    profiles._push[targetUser] = kept
+    saveLocalProfiles()
+    if (drive.isEnabled()) drive.saveProfiles(profiles).catch(() => undefined)
+  }
 }
 
 const resolveAccountId = raw => {
@@ -236,9 +333,11 @@ const verifySessionToken = token => {
 
 const setCorsHeaders = (req, res) => {
   const origin = req.headers.origin
-  res.setHeader('Access-Control-Allow-Origin', origin || '*')
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+  }
   res.setHeader('Vary', 'Origin')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
   res.setHeader('Access-Control-Max-Age', '86400')
 }
@@ -274,6 +373,38 @@ const readRequestBody = (req, maxBytes) => new Promise((resolve, reject) => {
   req.on('error', reject)
 })
 
+const streamRequestToTempFile = (req, maxBytes) => new Promise((resolve, reject) => {
+  const tempPath = path.join(os.tmpdir(), `pengiverse-upload-${crypto.randomUUID()}.bin`)
+  const out = fs.createWriteStream(tempPath)
+  let total = 0
+  let failed = false
+  const fail = err => {
+    if (failed) return
+    failed = true
+    out.destroy()
+    fs.unlink(tempPath, () => undefined)
+    reject(err)
+  }
+  req.on('data', chunk => {
+    total += chunk.length
+    if (total > maxBytes) {
+      req.destroy()
+      fail(Object.assign(new Error('File exceeds maximum upload size'), { statusCode: 413 }))
+      return
+    }
+    if (!out.write(chunk)) {
+      req.pause()
+      out.once('drain', () => { if (!failed) req.resume() })
+    }
+  })
+  req.on('end', () => {
+    if (failed) return
+    out.end(() => resolve({ filePath: tempPath, totalSize: total }))
+  })
+  req.on('error', fail)
+  out.on('error', fail)
+})
+
 const server = http.createServer(async (req, res) => {
   setCorsHeaders(req, res)
   if (req.method === 'OPTIONS') {
@@ -286,7 +417,7 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/healthz')) {
-    sendJson(res, 200, { ok: true, driveEnabled: drive.isEnabled() })
+    sendJson(res, 200, { ok: true, driveEnabled: drive.isEnabled(), pushEnabled })
     return
   }
 
@@ -300,6 +431,94 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/drive/status') {
       sendJson(res, 200, { enabled: drive.isEnabled() })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/drive/quota') {
+      if (!drive.isEnabled()) {
+        sendJson(res, 200, { enabled: false, quota: null })
+        return
+      }
+      try {
+        const quota = await drive.getStorageQuota()
+        sendJson(res, 200, { enabled: true, quota })
+      } catch (err) {
+        sendJson(res, 502, { error: err.message || 'Failed to read Drive quota' })
+      }
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/space') {
+      sendJson(res, 200, { space: profiles._space, persisted: drive.isEnabled() ? 'drive' : 'session' })
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/space') {
+      let body
+      try {
+        const rawBody = await readRequestBody(req, 64 * 1024)
+        body = JSON.parse(rawBody.toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body' })
+        return
+      }
+      const prevSpace = { ...profiles._space, dates: [...(profiles._space.dates || [])] }
+      profiles._space = sanitizeSpace({
+        notes: Object.prototype.hasOwnProperty.call(body, 'notes') ? body.notes : profiles._space.notes,
+        dates: Object.prototype.hasOwnProperty.call(body, 'dates') ? body.dates : profiles._space.dates,
+      })
+      try {
+        if (drive.isEnabled()) await drive.saveProfiles(profiles)
+        saveLocalProfiles()
+      } catch (err) {
+        profiles._space = prevSpace
+        sendJson(res, 502, { error: err.message || 'Failed to save shared space to Drive' })
+        return
+      }
+      broadcastSpace()
+      sendJson(res, 200, { ok: true, space: profiles._space, persisted: drive.isEnabled() ? 'drive' : 'session' })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/push/public-key') {
+      sendJson(res, 200, { enabled: pushEnabled, publicKey: pushEnabled ? vapidPublicKey : '' })
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/push/subscribe') {
+      let sub
+      try {
+        sub = JSON.parse((await readRequestBody(req, 16 * 1024)).toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid subscription payload' })
+        return
+      }
+      if (!sub?.endpoint || typeof sub.endpoint !== 'string') {
+        sendJson(res, 400, { error: 'Subscription endpoint is required' })
+        return
+      }
+      const list = (profiles._push[session.user] || []).filter(s => s.endpoint !== sub.endpoint)
+      list.push(sub)
+      profiles._push[session.user] = list.slice(-10)
+      saveLocalProfiles()
+      if (drive.isEnabled()) drive.saveProfiles(profiles).catch(() => undefined)
+      sendJson(res, 200, { ok: true, enabled: pushEnabled })
+      return
+    }
+
+    if (req.method === 'DELETE' && pathname === '/api/push/subscribe') {
+      let body = {}
+      try {
+        body = JSON.parse((await readRequestBody(req, 8 * 1024)).toString('utf8') || '{}')
+      } catch { /* ignore */ }
+      if (body.endpoint) {
+        profiles._push[session.user] = (profiles._push[session.user] || []).filter(s => s.endpoint !== body.endpoint)
+      } else {
+        profiles._push[session.user] = []
+      }
+      saveLocalProfiles()
+      if (drive.isEnabled()) drive.saveProfiles(profiles).catch(() => undefined)
+      sendJson(res, 200, { ok: true })
       return
     }
 
@@ -486,20 +705,35 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (req.method === 'POST') {
+        let tempFile = null
         try {
-          const body = await readRequestBody(req, MAX_MEDIA_UPLOAD_BYTES)
+          tempFile = await streamRequestToTempFile(req, MAX_MEDIA_UPLOAD_BYTES)
           const rawName = parsedUrl.searchParams.get('name') || 'file'
-          const receiver = partnerOf(session.user)
-          const uploaded = await drive.uploadMediaToUserFolders({
+          const uploaded = await drive.uploadMediaFromFile({
             id: mediaId,
             sender: session.user,
-            receiver,
             fileName: rawName,
-            bodyBuffer: body,
+            filePath: tempFile.filePath,
+            totalSize: tempFile.totalSize,
           })
           sendJson(res, 200, { ok: true, id: mediaId, ...uploaded })
         } catch (err) {
           sendJson(res, err.statusCode || 502, { error: err.message || 'Failed to upload media to Drive' })
+        } finally {
+          if (tempFile?.filePath) fs.unlink(tempFile.filePath, () => undefined)
+        }
+        return
+      }
+
+      if (req.method === 'DELETE') {
+        try {
+          const result = await drive.deleteMedia(mediaId)
+          drive.mutateMessage(mediaId, item => ({ ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() })).catch(() => undefined)
+          const partnerSocket = users.get(partnerOf(session.user))
+          if (partnerSocket) send(partnerSocket, { type: 'message_delete', from: session.user, id: mediaId })
+          sendJson(res, 200, { ok: true, id: mediaId, ...result })
+        } catch (err) {
+          sendJson(res, 502, { error: err.message || 'Failed to delete media from Drive' })
         }
         return
       }
@@ -574,10 +808,12 @@ wss.on('connection', socket => {
         displayName: profiles[user].displayName,
         preferences: profiles[user].preferences,
         settings: publicSettings(),
+        space: profiles._space,
         profiles: publicProfiles(),
         role: account.role,
         token,
         driveEnabled: drive.isEnabled(),
+        pushEnabled,
         profilePersistence: drive.isEnabled() ? 'drive' : 'session',
         ...(drive.isEnabled() ? { storageKey: storageKeyBase64 } : {}),
       })
@@ -647,6 +883,11 @@ wss.on('connection', socket => {
         })
       }
       if (!destination) {
+        sendPushToUser(partnerOf(user), {
+          title: profiles[user].displayName || user,
+          body: 'New encrypted message',
+          tag: 'pengiverse-msg',
+        }).catch(() => undefined)
         if (drive.isEnabled()) {
           send(socket, { type: 'delivery', id: message.id, status: 'delivered', stored: true })
         } else {
@@ -753,6 +994,15 @@ wss.on('connection', socket => {
       return
     }
 
+    if (message.type === 'message_pin') {
+      const nextPinned = message.pinnedMessage ? sanitizePinnedMessage(message.pinnedMessage) : null
+      profiles._settings = { ...profiles._settings, pinnedMessage: nextPinned }
+      saveLocalProfiles()
+      if (drive.isEnabled()) drive.saveProfiles(profiles).catch(err => console.error('Drive pin save failed:', err.message))
+      broadcastSettings()
+      return
+    }
+
     if (message.type === 'message_delete') {
       if (typeof message.id !== 'string' || !message.id) return
       if (drive.isEnabled()) {
@@ -798,6 +1048,11 @@ wss.on('connection', socket => {
       }
       const destination = users.get(partnerOf(user))
       if (!destination && message.type === 'offer') {
+        sendPushToUser(partnerOf(user), {
+          title: profiles[user].displayName || user,
+          body: `Incoming ${message.mode === 'audio' ? 'audio' : 'video'} call`,
+          tag: 'pengiverse-call',
+        }).catch(() => undefined)
         send(socket, { type: 'call_end', from: partnerOf(user), reason: 'Recipient is offline' })
         return
       }

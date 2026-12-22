@@ -1,6 +1,12 @@
 import { useState } from 'react'
-import { ArrowUp, Download, FileIcon, FolderArchive, LockKeyhole, Music, X } from 'lucide-react'
+import { ArrowUp, Download, FileIcon, FolderArchive, HardDrive, LockKeyhole, Music, Trash2, X } from 'lucide-react'
 import { formatBytes, inferPreviewKind, type FileMeta } from './media'
+
+export type DriveQuota = {
+  limit: number
+  usage: number
+  usageInDrive: number
+}
 
 export type GalleryMessageItem = {
   id: string
@@ -15,18 +21,23 @@ export function MediaGalleryDrawer({
   items,
   mediaUrls,
   driveEnabled,
+  quota,
   senderName,
   onLoadDrive,
+  onDeleteMedia,
   onClose,
 }: {
   items: GalleryMessageItem[]
   mediaUrls: Record<string, string>
   driveEnabled: boolean
+  quota: DriveQuota | null
   senderName: (id: 'Admin' | 'Penguin') => string
   onLoadDrive: (id: string) => void
+  onDeleteMedia: (id: string) => void
   onClose: () => void
 }) {
   const [tab, setTab] = useState<'all' | 'media' | 'files'>('all')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   const filtered = items
     .filter(item => {
@@ -38,6 +49,8 @@ export function MediaGalleryDrawer({
     .slice()
     .sort((a, b) => (b.sentAt ?? 0) - (a.sentAt ?? 0))
 
+  const pct = quota && quota.limit > 0 ? Math.min(100, Math.round((quota.usage / quota.limit) * 100)) : 0
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Media gallery" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="gallery-panel">
@@ -45,6 +58,15 @@ export function MediaGalleryDrawer({
           <h2>Media Gallery ({items.length})</h2>
           <button className="close-button" aria-label="Close media gallery" onClick={onClose}><X size={18} /></button>
         </div>
+        {driveEnabled && quota && quota.limit > 0 && (
+          <div className="quota-bar-wrap">
+            <div className="quota-label">
+              <span><HardDrive size={12} className="inline-icon" /> Drive Storage</span>
+              <span>{formatBytes(quota.usage)} / {formatBytes(quota.limit)} ({pct}%)</span>
+            </div>
+            <div className="quota-track"><div className="quota-fill" style={{ width: `${pct}%` }} /></div>
+          </div>
+        )}
         <div className="gallery-tabs">
           <button type="button" className={tab === 'all' ? 'active' : ''} onClick={() => setTab('all')}>All</button>
           <button type="button" className={tab === 'media' ? 'active' : ''} onClick={() => setTab('media')}>Photos & Videos</button>
@@ -58,6 +80,7 @@ export function MediaGalleryDrawer({
               {filtered.map(item => {
                 const url = mediaUrls[item.id]
                 const kind = inferPreviewKind(item.fileMeta.mimeType, item.fileMeta.name)
+                const isConfirming = confirmDeleteId === item.id
                 return (
                   <div key={item.id} className="gallery-card">
                     <div className="gallery-thumb">
@@ -73,15 +96,32 @@ export function MediaGalleryDrawer({
                       <strong title={item.fileMeta.name}>{item.fileMeta.name}</strong>
                       <span>{senderName(item.sender)} · {formatBytes(item.fileMeta.size)}</span>
                     </div>
-                    {url ? (
-                      <a className="file-action-button gallery-action" href={url} download={item.fileMeta.name} title="Download">
-                        <Download size={14} />
-                      </a>
-                    ) : (driveEnabled || item.driveStored) ? (
-                      <button type="button" className="file-action-button gallery-action" onClick={() => onLoadDrive(item.id)} title="Load from Drive">
-                        <Download size={14} />
+                    <div className="gallery-actions">
+                      {url ? (
+                        <a className="file-action-button gallery-btn" href={url} download={item.fileMeta.name} title="Download">
+                          <Download size={14} />
+                        </a>
+                      ) : (driveEnabled || item.driveStored) ? (
+                        <button type="button" className="file-action-button gallery-btn" onClick={() => onLoadDrive(item.id)} title="Load from Drive">
+                          <Download size={14} />
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className={`file-action-button gallery-btn${isConfirming ? ' confirm-del' : ''}`}
+                        title={isConfirming ? 'Confirm delete from Drive & chat' : 'Delete media'}
+                        onClick={() => {
+                          if (isConfirming) {
+                            onDeleteMedia(item.id)
+                            setConfirmDeleteId(null)
+                          } else {
+                            setConfirmDeleteId(item.id)
+                          }
+                        }}
+                      >
+                        <Trash2 size={13} />
                       </button>
-                    ) : null}
+                    </div>
                   </div>
                 )
               })}

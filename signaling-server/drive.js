@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const DRIVE_API = 'https://www.googleapis.com/drive/v3'
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3'
@@ -6,6 +8,8 @@ const MEDIA_FOLDER_NAME = 'media'
 const MESSAGES_FILE_NAME = 'messages.json'
 const PROFILES_FILE_NAME = 'profiles.json'
 const MAX_MESSAGES_STORED = 5000
+const RESUMABLE_THRESHOLD_BYTES = 5 * 1024 * 1024 // Stream via resumable upload above 5 MB
+const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024 // Must be multiple of 256 KB per Google Drive spec
 
 export class DriveStorage {
   constructor(config = {}) {
@@ -390,19 +394,78 @@ export class DriveStorage {
     return job
   }
 
-  async uploadMediaToUserFolders({ id, sender, receiver, fileName, bodyBuffer }) {
+  async findAllMediaByPengiverseId(safeId) {
+    const esc = value => String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    const q = encodeURIComponent(`appProperties has { key='pengiverseId' and value='${esc(safeId)}' } and trashed = false`)
+    const res = await this.driveFetch(`${this.apiBase}/files?q=${q}&fields=files(id,name,appProperties,size)&pageSize=20`)
+    if (!res.ok) throw new Error(`Drive media lookup failed (${res.status})`)
+    const data = await res.json()
+    return data.files || []
+  }
+
+  async uploadResumableFromFile({ name, mimeType, parentId, appProperties, filePath, totalSize }) {
+    const initRes = await this.driveFetch(`${this.uploadBase}/files?uploadType=resumable&fields=id`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType || 'application/octet-stream',
+        'X-Upload-Content-Length': String(totalSize),
+      },
+      body: JSON.stringify({
+        name,
+        ...(parentId ? { parents: [parentId] } : {}),
+        ...(appProperties ? { appProperties } : {}),
+      }),
+    })
+    if (!initRes.ok) {
+      const errText = await initRes.text().catch(() => '')
+      throw new Error(`Drive resumable init failed (${initRes.status}): ${errText.slice(0, 200)}`)
+    }
+    const uploadUrl = initRes.headers.get('location')
+    if (!uploadUrl) throw new Error('Drive resumable init missing Location header')
+
+    const fd = fs.openSync(filePath, 'r')
+    try {
+      let offset = 0
+      while (offset < totalSize) {
+        const chunkLen = Math.min(RESUMABLE_CHUNK_BYTES, totalSize - offset)
+        const buf = Buffer.allocUnsafe(chunkLen)
+        fs.readSync(fd, buf, 0, chunkLen, offset)
+        const end = offset + chunkLen - 1
+        const putRes = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': mimeType || 'application/octet-stream',
+            'Content-Length': String(chunkLen),
+            'Content-Range': `bytes ${offset}-${end}/${totalSize}`,
+          },
+          body: buf,
+        })
+        if (putRes.status === 200 || putRes.status === 201) {
+          const data = await putRes.json()
+          return data.id
+        }
+        if (putRes.status !== 308) {
+          const errText = await putRes.text().catch(() => '')
+          throw new Error(`Drive resumable chunk failed (${putRes.status}): ${errText.slice(0, 200)}`)
+        }
+        offset += chunkLen
+      }
+      throw new Error('Drive resumable upload ended without completion response')
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  async uploadMediaToUserFolders({ id, sender, fileName, bodyBuffer }) {
     if (!this.isEnabled()) throw new Error('Google Drive storage is not configured')
     const safeId = sanitizeMediaId(id)
     const safeSender = sender === 'Admin' ? 'Admin' : 'Penguin'
-    const safeReceiver = receiver === 'Admin' ? 'Admin' : 'Penguin'
     const formattedName = formatDriveFileName(fileName)
 
-    const [sentFolderId, receivedFolderId] = await Promise.all([
-      this.ensureUserBoxFolder(safeSender, 'Sent'),
-      this.ensureUserBoxFolder(safeReceiver, 'Received'),
-    ])
-
-    const sentFileId = await this.uploadMultipart({
+    // Single-copy storage (saves 50% Drive quota vs copying to both Sent & Received)
+    const sentFolderId = await this.ensureUserBoxFolder(safeSender, 'Sent')
+    const storedFileId = await this.uploadMultipart({
       name: formattedName,
       mimeType: 'application/octet-stream',
       parentId: sentFolderId,
@@ -410,19 +473,77 @@ export class DriveStorage {
       body: bodyBuffer,
     })
 
-    const receivedFileId = await this.copyFile(sentFileId, formattedName, receivedFolderId, {
-      pengiverseId: safeId,
-      owner: safeReceiver,
-      box: 'Received',
-    })
-
-    this.mediaFileIdCache.set(safeId, sentFileId)
+    this.mediaFileIdCache.set(safeId, storedFileId)
     return {
-      sentFileId,
-      receivedFileId,
+      sentFileId: storedFileId,
+      fileId: storedFileId,
       storedName: formattedName,
       sentPath: `${APP_FOLDER_NAME}/${safeSender}/Sent/${formattedName}`,
-      receivedPath: `${APP_FOLDER_NAME}/${safeReceiver}/Received/${formattedName}`,
+    }
+  }
+
+  async uploadMediaFromFile({ id, sender, fileName, filePath, totalSize }) {
+    if (!this.isEnabled()) throw new Error('Google Drive storage is not configured')
+    const safeId = sanitizeMediaId(id)
+    const safeSender = sender === 'Admin' ? 'Admin' : 'Penguin'
+    const formattedName = formatDriveFileName(fileName)
+    const sentFolderId = await this.ensureUserBoxFolder(safeSender, 'Sent')
+
+    let storedFileId
+    if (totalSize > RESUMABLE_THRESHOLD_BYTES) {
+      storedFileId = await this.uploadResumableFromFile({
+        name: formattedName,
+        mimeType: 'application/octet-stream',
+        parentId: sentFolderId,
+        appProperties: { pengiverseId: safeId, owner: safeSender, box: 'Sent' },
+        filePath,
+        totalSize,
+      })
+    } else {
+      const bodyBuffer = fs.readFileSync(filePath)
+      storedFileId = await this.uploadMultipart({
+        name: formattedName,
+        mimeType: 'application/octet-stream',
+        parentId: sentFolderId,
+        appProperties: { pengiverseId: safeId, owner: safeSender, box: 'Sent' },
+        body: bodyBuffer,
+      })
+    }
+
+    this.mediaFileIdCache.set(safeId, storedFileId)
+    return {
+      sentFileId: storedFileId,
+      fileId: storedFileId,
+      storedName: formattedName,
+      sentPath: `${APP_FOLDER_NAME}/${safeSender}/Sent/${formattedName}`,
+    }
+  }
+
+  async deleteMedia(id) {
+    if (!this.isEnabled()) return { deletedCount: 0 }
+    const safeId = sanitizeMediaId(id)
+    const files = await this.findAllMediaByPengiverseId(safeId)
+    let deletedCount = 0
+    for (const file of files) {
+      if (!file?.id) continue
+      const res = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' })
+      if (res.ok || res.status === 404) deletedCount += 1
+    }
+    this.mediaFileIdCache.delete(safeId)
+    return { deletedCount }
+  }
+
+  async getStorageQuota() {
+    if (!this.isEnabled()) return null
+    const res = await this.driveFetch(`${this.apiBase}/about?fields=storageQuota`)
+    if (!res.ok) throw new Error(`Drive quota check failed (${res.status})`)
+    const data = await res.json()
+    const q = data.storageQuota || {}
+    return {
+      limit: Number(q.limit || 0),
+      usage: Number(q.usage || 0),
+      usageInDrive: Number(q.usageInDrive || 0),
+      usageInDriveTrash: Number(q.usageInDriveTrash || 0),
     }
   }
 

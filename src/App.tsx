@@ -1,29 +1,35 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, Bell, BellOff, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, Paperclip, Pencil, Phone, PhoneOff, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowUp, Bell, BellOff, CalendarHeart, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
 import {
   ACCENT_PRESETS,
   DISAPPEARING_OPTIONS,
   QUICK_REACTIONS,
   WALLPAPER_PRESETS,
   applyThemePreferences,
+  deriveVaultPassphraseKey,
   formatDisappearingLabel,
   hashPin,
   isExpiredMessage,
   loadLocalPreferences,
   loadLockSettings,
+  loadVaultPassphrase,
   notifyUser,
   requestNotificationPermission,
   saveLocalPreferences,
   saveLockSettings,
+  saveVaultPassphrase,
   startRingtone,
+  subscribeWebPush,
   type AccentId,
   type LockSettings,
+  type PinnedMessageRef,
   type ReactionMap,
   type ReplyRef,
   type UserPreferences,
   type WallpaperId,
 } from './enhancements'
-import { CallChatDrawer, LockOverlay, MediaGalleryDrawer } from './Overlays'
+import { CallChatDrawer, LockOverlay, MediaGalleryDrawer, type DriveQuota } from './Overlays'
+import { SpaceDrawer, type SharedSpace } from './SpaceDrawer'
 import {
   FILE_CHUNK_SIZE,
   MEDIA_DB_MAX_BYTES,
@@ -314,6 +320,20 @@ function App() {
   const [showSearch, setShowSearch] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [showGallery, setShowGallery] = useState(false)
+  const [driveQuota, setDriveQuota] = useState<DriveQuota | null>(null)
+  const [showSpace, setShowSpace] = useState(false)
+  const [space, setSpace] = useState<SharedSpace>({ notes: '', dates: [] })
+  const [spaceSaving, setSpaceSaving] = useState(false)
+  const [pinnedMessage, setPinnedMessage] = useState<PinnedMessageRef | null>(null)
+  const [renderWakeState, setRenderWakeState] = useState<'idle' | 'waking' | 'ready'>('idle')
+  const [visibleLimit, setVisibleLimit] = useState(50)
+  const [remoteSpeaking, setRemoteSpeaking] = useState(false)
+  const [localSpeaking, setLocalSpeaking] = useState(false)
+  const [networkNotice, setNetworkNotice] = useState('')
+  const [pushStatus, setPushStatus] = useState<'idle' | 'subscribed' | 'unavailable' | 'denied'>('idle')
+  const [vaultPassphraseDraft, setVaultPassphraseDraft] = useState('')
+  const [vaultPassphraseActive, setVaultPassphraseActive] = useState(() => Boolean(loadVaultPassphrase()))
+  const vaultPassphraseKeyRef = useRef<CryptoKey | null>(null)
   const [ringtoneMuted, setRingtoneMuted] = useState(false)
   const ringtoneStopRef = useRef<(() => void) | null>(null)
   const [callChatOpen, setCallChatOpen] = useState(false)
@@ -414,6 +434,122 @@ function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
+
+  useEffect(() => {
+    const saved = loadVaultPassphrase()
+    if (!saved) {
+      vaultPassphraseKeyRef.current = null
+      return
+    }
+    deriveVaultPassphraseKey(saved)
+      .then(key => { vaultPassphraseKeyRef.current = key })
+      .catch(() => { vaultPassphraseKeyRef.current = null })
+  }, [])
+
+  // Pre-warm Render free tier on page load so login feels instant
+  useEffect(() => {
+    const wsUrl = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
+    const healthUrl = `${signalingHttpBase(wsUrl)}/healthz`
+    let done = false
+    const wakeTimer = window.setTimeout(() => { if (!done) setRenderWakeState('waking') }, 1200)
+    fetch(healthUrl, { method: 'GET' })
+      .then(res => { if (res.ok) setRenderWakeState('ready') })
+      .catch(() => undefined)
+      .finally(() => { done = true; window.clearTimeout(wakeTimer) })
+    return () => { done = true; window.clearTimeout(wakeTimer) }
+  }, [])
+
+  // Auto-fetch Drive quota whenever Media Gallery opens
+  useEffect(() => {
+    if (!showGallery || !driveEnabled || !sessionTokenRef.current || !apiBaseRef.current) return
+    fetch(`${apiBaseRef.current}/api/drive/quota`, { headers: { Authorization: `Bearer ${sessionTokenRef.current}` } })
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (d?.quota) setDriveQuota(d.quota) })
+      .catch(() => undefined)
+  }, [showGallery, driveEnabled])
+
+  // Speaking glow ring on audio/video calls via Web Audio AnalyserNode
+  useEffect(() => {
+    if (!callActive) { setRemoteSpeaking(false); setLocalSpeaking(false); return }
+    let raf: number | null = null
+    let ctx: AudioContext | null = null
+    const analysers: { analyser: AnalyserNode; data: Uint8Array<ArrayBuffer>; setter: (v: boolean) => void }[] = []
+    try {
+      ctx = new (window.AudioContext || (window as any).webkitAudioContext)()
+      const attach = (stream: MediaStream | null, setter: (v: boolean) => void) => {
+        if (!stream || !ctx) return
+        const audioTracks = stream.getAudioTracks().filter(t => t.readyState === 'live')
+        if (!audioTracks.length) return
+        const src = ctx.createMediaStreamSource(new MediaStream(audioTracks))
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 256
+        src.connect(analyser)
+        analysers.push({ analyser, data: new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount)), setter })
+      }
+      attach(remoteStream, setRemoteSpeaking)
+      attach(localStream, setLocalSpeaking)
+      if (!analysers.length) return
+      const tick = () => {
+        for (const item of analysers) {
+          item.analyser.getByteFrequencyData(item.data)
+          let sum = 0
+          for (let i = 0; i < item.data.length; i += 1) sum += item.data[i]
+          item.setter(sum / item.data.length > 18)
+        }
+        raf = requestAnimationFrame(tick)
+      }
+      raf = requestAnimationFrame(tick)
+    } catch { /* audio analysis unavailable */ }
+    return () => {
+      if (raf !== null) cancelAnimationFrame(raf)
+      if (ctx) ctx.close().catch(() => undefined)
+      setRemoteSpeaking(false)
+      setLocalSpeaking(false)
+    }
+  }, [callActive, remoteStream, localStream])
+
+  // Auto Picture-in-Picture when switching tabs during video call
+  useEffect(() => {
+    if (!callActive || callMode !== 'video') return
+    const onVis = () => {
+      const videoEl = remoteVideo.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null
+      if (!videoEl || !videoEl.requestPictureInPicture || !('pictureInPictureEnabled' in document)) return
+      if (document.visibilityState === 'hidden' && !document.pictureInPictureElement && videoEl.readyState >= 2) {
+        videoEl.requestPictureInPicture().catch(() => undefined)
+      } else if (document.visibilityState === 'visible' && document.pictureInPictureElement) {
+        document.exitPictureInPicture().catch(() => undefined)
+      }
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [callActive, callMode])
+
+  // Network switch banner during active calls
+  useEffect(() => {
+    if (!callActive) { setNetworkNotice(''); return }
+    const showTemp = (msg: string) => {
+      setNetworkNotice(msg)
+      window.setTimeout(() => setNetworkNotice(curr => curr === msg ? '' : curr), 3800)
+    }
+    const onOffline = () => setNetworkNotice('Network offline — waiting to reconnect…')
+    const onOnline = () => {
+      showTemp('Network restored — stabilizing call…')
+      if (peerRef.current && typeof peerRef.current.restartIce === 'function') peerRef.current.restartIce()
+    }
+    const conn = (navigator as any).connection
+    const onConnChange = () => {
+      showTemp(`Network switched (${conn?.effectiveType || 'updated'}) — stabilizing call…`)
+      if (peerRef.current && typeof peerRef.current.restartIce === 'function') peerRef.current.restartIce()
+    }
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('online', onOnline)
+    conn?.addEventListener?.('change', onConnChange)
+    return () => {
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('online', onOnline)
+      conn?.removeEventListener?.('change', onConnChange)
+    }
+  }, [callActive])
 
   useEffect(() => {
     applyThemePreferences(preferences)
@@ -552,12 +688,20 @@ function App() {
     }
 
     const processIncomingMessage = async (message: any, allowRetryKeyExchange: boolean): Promise<'ok' | 'buffered' | 'failed'> => {
-      const decryptionKey = message.encScheme === 'vault' ? storageKeyRef.current : keyRef.current
+      const decryptionKey = message.encScheme === 'passphrase'
+        ? vaultPassphraseKeyRef.current
+        : message.encScheme === 'vault'
+          ? storageKeyRef.current
+          : keyRef.current
       if (!decryptionKey) {
         if (!pendingMessagesRef.current.some(item => item.id === message.id)) {
           pendingMessagesRef.current = [...pendingMessagesRef.current.slice(-49), message]
         }
-        if (message.encScheme !== 'vault') await sendKeyExchange(socket, true)
+        if (message.encScheme === 'passphrase') {
+          setDeliveryError('Enter the shared Vault Passphrase in Account Settings to decrypt messages.')
+        } else if (message.encScheme !== 'vault') {
+          await sendKeyExchange(socket, true)
+        }
         return 'buffered'
       }
       const existing = await loadMessages()
@@ -684,9 +828,11 @@ function App() {
             }
             hydrated.push(msg)
             await saveMessage(msg)
-          } else if (rec.payload?.cipher && rec.payload?.iv && rec.encScheme === 'vault') {
+          } else if (rec.payload?.cipher && rec.payload?.iv && (rec.encScheme === 'vault' || rec.encScheme === 'passphrase')) {
+            const decKey = rec.encScheme === 'passphrase' ? vaultPassphraseKeyRef.current : vaultKey
+            if (!decKey) continue
             try {
-              const text = await decryptText(rec.payload.cipher, rec.payload.iv, vaultKey)
+              const text = await decryptText(rec.payload.cipher, rec.payload.iv, decKey)
               const msg: Message = {
                 id: rec.id,
                 sender: rec.from,
@@ -791,6 +937,12 @@ function App() {
           if (message.settings && typeof message.settings.disappearingMs === 'number') {
             setDisappearingMs(message.settings.disappearingMs)
           }
+          if (message.settings && Object.prototype.hasOwnProperty.call(message.settings, 'pinnedMessage')) {
+            setPinnedMessage(message.settings.pinnedMessage || null)
+          }
+          if (message.space && typeof message.space === 'object') {
+            setSpace({ notes: String(message.space.notes || ''), dates: Array.isArray(message.space.dates) ? message.space.dates : [] })
+          }
           if (message.profilePersistence === 'drive' || message.profilePersistence === 'session') {
             setProfilePersistence(message.profilePersistence)
           }
@@ -827,8 +979,14 @@ function App() {
           const serverProfiles = extractProfileNames(message.profiles)
           if (serverProfiles) setProfiles(serverProfiles)
         }
-        if (message.type === 'settings_updated' && typeof message.settings?.disappearingMs === 'number') {
-          setDisappearingMs(message.settings.disappearingMs)
+        if (message.type === 'settings_updated') {
+          if (typeof message.settings?.disappearingMs === 'number') setDisappearingMs(message.settings.disappearingMs)
+          if (message.settings && Object.prototype.hasOwnProperty.call(message.settings, 'pinnedMessage')) {
+            setPinnedMessage(message.settings.pinnedMessage || null)
+          }
+        }
+        if (message.type === 'space_updated' && message.space) {
+          setSpace({ notes: String(message.space.notes || ''), dates: Array.isArray(message.space.dates) ? message.space.dates : [] })
         }
         if (message.type === 'typing') {
           setPartnerTyping(Boolean(message.active))
@@ -1367,8 +1525,10 @@ function App() {
     const text = draft.trim()
     if (!text || !user) return
     setDeliveryError('')
-    const useVault = driveEnabledRef.current && Boolean(storageKeyRef.current)
-    const key = useVault ? storageKeyRef.current : keyRef.current
+    const usePassphrase = Boolean(vaultPassphraseKeyRef.current)
+    const useVault = !usePassphrase && driveEnabledRef.current && Boolean(storageKeyRef.current)
+    const key = usePassphrase ? vaultPassphraseKeyRef.current : useVault ? storageKeyRef.current : keyRef.current
+    const activeEncScheme = usePassphrase ? 'passphrase' : useVault ? 'vault' : 'ecdh'
     if (!key) {
       setDeliveryError('Waiting for secure session key. Make sure both users are online.')
       return
@@ -1398,7 +1558,7 @@ function App() {
           id: editingMessageId,
           to: partnerOfUser(user.username),
           payload,
-          encScheme: useVault ? 'vault' : 'ecdh',
+          encScheme: activeEncScheme,
           editedAt,
         }))
         setEditingMessageId(null)
@@ -1425,7 +1585,7 @@ function App() {
         cipher: payload.cipher,
         iv: payload.iv,
         status: 'sending',
-        driveStored: useVault,
+        driveStored: useVault || usePassphrase,
         ...(currentReply ? { replyTo: currentReply } : {}),
         ...(expiresAt ? { expiresAt } : {}),
       }
@@ -1445,7 +1605,7 @@ function App() {
         id: message.id,
         to: partnerOfUser(user.username),
         payload,
-        encScheme: useVault ? 'vault' : 'ecdh',
+        encScheme: activeEncScheme,
         time: message.time,
         sentAt,
         ...(currentReply ? { replyTo: currentReply } : {}),
@@ -1518,6 +1678,99 @@ function App() {
       setEditingMessageId(null)
       setDraft('')
     }
+  }
+
+  const togglePinMessage = (message: Message) => {
+    if (!user || message.deleted) return
+    const nextPinned: PinnedMessageRef | null = pinnedMessage?.id === message.id
+      ? null
+      : {
+          id: message.id,
+          sender: message.sender,
+          preview: message.fileMeta ? message.fileMeta.name : message.text.slice(0, 120),
+          isMedia: Boolean(message.fileMeta),
+          pinnedAt: Date.now(),
+        }
+    setPinnedMessage(nextPinned)
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'message_pin', pinnedMessage: nextPinned }))
+    }
+  }
+
+  const deleteMediaFromDrive = async (id: string) => {
+    if (!sessionTokenRef.current || !apiBaseRef.current) return
+    try {
+      if (driveEnabled) {
+        await fetch(`${apiBaseRef.current}/api/media/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+        })
+      }
+      setMessages(current => current.map(item => item.id === id ? { ...item, deleted: true, text: '', fileMeta: undefined } : item))
+      if (mediaUrlsRef.current[id]) {
+        URL.revokeObjectURL(mediaUrlsRef.current[id])
+        const next = { ...mediaUrlsRef.current }
+        delete next[id]
+        mediaUrlsRef.current = next
+        setMediaUrls(next)
+      }
+      if (driveEnabled) {
+        fetch(`${apiBaseRef.current}/api/drive/quota`, { headers: { Authorization: `Bearer ${sessionTokenRef.current}` } })
+          .then(r => r.ok ? r.json() : null)
+          .then(d => { if (d?.quota) setDriveQuota(d.quota) })
+          .catch(() => undefined)
+      }
+    } catch {
+      setDeliveryError('Could not delete media from Drive.')
+    }
+  }
+
+  const saveSharedSpace = async (nextSpace: SharedSpace) => {
+    if (!sessionTokenRef.current || !apiBaseRef.current) return
+    setSpaceSaving(true)
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/space`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(nextSpace),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        if (data.space) setSpace(data.space)
+      }
+    } finally {
+      setSpaceSaving(false)
+    }
+  }
+
+  const toggleManualPip = async () => {
+    const videoEl = remoteVideo.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null
+    if (!videoEl?.requestPictureInPicture) return
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture()
+      else await videoEl.requestPictureInPicture()
+    } catch { /* PiP unavailable */ }
+  }
+
+  const saveCustomVaultPassphrase = async () => {
+    const trimmed = vaultPassphraseDraft.trim()
+    if (trimmed.length < 6) {
+      setProfileError('Vault passphrase must be at least 6 characters.')
+      return
+    }
+    const key = await deriveVaultPassphraseKey(trimmed)
+    vaultPassphraseKeyRef.current = key
+    saveVaultPassphrase(trimmed)
+    setVaultPassphraseActive(true)
+    setVaultPassphraseDraft('')
+    setProfileSuccess('Zero-knowledge vault passphrase active on this device.')
+  }
+
+  const clearCustomVaultPassphrase = () => {
+    vaultPassphraseKeyRef.current = null
+    saveVaultPassphrase('')
+    setVaultPassphraseActive(false)
+    setProfileSuccess('Switched back to automatic encryption.')
   }
 
   const updatePreference = async (patch: Partial<UserPreferences>) => {
@@ -2324,6 +2577,11 @@ function App() {
     ))
     : orderedMessages
 
+  const isSearching = Boolean(showSearch && searchQuery.trim())
+  const totalVisible = visibleMessages.length
+  const renderedMessages = isSearching ? visibleMessages : visibleMessages.slice(-visibleLimit)
+  const hiddenCount = isSearching ? 0 : Math.max(0, totalVisible - renderedMessages.length)
+
   const galleryItems = orderedMessages.filter(m => m.fileMeta && !m.deleted).map(m => ({
     id: m.id,
     sender: m.sender,
@@ -2472,7 +2730,7 @@ function App() {
             {authError && <p className="auth-error">{authError}</p>}
             <button className="primary-button" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : <>Continue <ArrowUp size={18} /></>}</button>
           </form>
-          <div className="security-note"><LockKeyhole size={14} /> End-to-end encrypted session</div>
+          <div className="security-note"><LockKeyhole size={14} /> {renderWakeState === 'waking' ? 'Waking server… first load may take a moment' : 'End-to-end encrypted session'}</div>
         </section>
       </main>
     )
@@ -2509,6 +2767,7 @@ function App() {
           </div>
         )}
         <div className="sidebar-footer">
+          <button onClick={() => setShowSpace(true)} title="Our Space" aria-label="Our Space"><CalendarHeart size={16} /></button>
           <button onClick={() => setShowGallery(true)} title="Media gallery" aria-label="Media gallery"><Images size={16} /></button>
           <button onClick={() => { setLockError(''); setIsLocked(true) }} title="Lock chat" aria-label="Lock chat"><Lock size={16} /></button>
           <button onClick={openProfileSettings} title="Account settings" aria-label="Account settings"><UserCog size={16} /></button>
@@ -2546,6 +2805,7 @@ function App() {
           </div>
           <div className="header-actions">
             <button aria-label="Search messages" title="Search messages" className={showSearch ? 'active' : ''} onClick={() => { setShowSearch(v => !v); setSearchQuery('') }}><Search size={17} /></button>
+            <button aria-label="Our Space" title="Our Space" onClick={() => setShowSpace(true)}><CalendarHeart size={17} /></button>
             <button aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
             <button aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
             <button aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
@@ -2554,6 +2814,17 @@ function App() {
             <button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={17} /></button>
           </div>
         </header>
+
+        {pinnedMessage && !callActive && (
+          <div className="pinned-bar">
+            <button type="button" className="pinned-jump" onClick={() => jumpToMessage(pinnedMessage.id)}>
+              <Pin size={13} />
+              <strong>{profiles[pinnedMessage.sender] || pinnedMessage.sender}:</strong>
+              <span>{pinnedMessage.isMedia ? `📎 ${pinnedMessage.preview}` : pinnedMessage.preview}</span>
+            </button>
+            <button type="button" className="pinned-close" aria-label="Unpin message" onClick={() => { setPinnedMessage(null); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'message_pin', pinnedMessage: null })) }}><X size={14} /></button>
+          </div>
+        )}
 
         {showSearch && !callActive && (
           <div className="search-bar">
@@ -2576,8 +2847,9 @@ function App() {
             <video ref={remoteVideo} className="remote-video" autoPlay playsInline onLoadedMetadata={() => setRemoteVideoReady(true)} />
             {!remoteVideoReady && remoteStream && <div className="video-loading">Waiting for remote video…</div>}
             {(!remoteStream || callMode === 'audio') && (
-              <div className="remote-placeholder"><div className="placeholder-avatar">{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'Audio call connected' : 'Waiting for camera'}</span></div>
+              <div className="remote-placeholder"><div className={`placeholder-avatar${remoteSpeaking ? ' speaking-ring' : ''}`}>{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'Audio call connected' : 'Waiting for camera'}</span></div>
             )}
+            {networkNotice && <div className="network-banner">{networkNotice}</div>}
 
             <div className="call-topbar">
               <div><span className={`connection-dot ${callStatus === 'Connected' ? 'connected' : ''}`} /><strong>{callStatus}</strong></div>
@@ -2601,7 +2873,7 @@ function App() {
               onPointerCancel={handlePipPointerUp}
               title="Drag to move preview"
             >
-              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className="placeholder-avatar small-placeholder">{myInitial}</div><span>Camera off</span></div>}
+              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>}
               <div className="local-name">{myDisplayName}</div>
             </div>
 
@@ -2625,6 +2897,7 @@ function App() {
                 <MessageSquare size={18} />
                 {callUnreadCount > 0 && !callChatOpen && <span className="unread-dot">{callUnreadCount}</span>}
               </button>
+              {callMode === 'video' && <button aria-label="Picture in Picture" title="Picture in Picture" onClick={toggleManualPip}><PictureInPicture2 size={18} /></button>}
               <button aria-label="Enter full screen" title="Full screen" onClick={toggleFullscreen}><Maximize2 size={18} /></button>
               <button aria-label="End call" title="End call" className="end-call" onClick={() => endCall()}><PhoneOff size={19} /></button>
               {callMode === 'video' && cameraDevices.length > 1 && <button aria-label="Switch camera" title="Switch camera" onClick={() => { const next = cameraDevices.find(device => device.deviceId !== selectedCamera) ?? cameraDevices[0]; if (next) switchCamera(next.deviceId) }}><SwitchCamera size={18} /></button>}
@@ -2652,7 +2925,12 @@ function App() {
             {disappearingMs > 0 && <span className="ttl-chip"><Clock size={11} /> {formatDisappearingLabel(disappearingMs)}</span>}
           </div>
           {deliveryError && <div className="auth-error message-error">{deliveryError}</div>}
-          {visibleMessages.map(message => {
+          {hiddenCount > 0 && (
+            <button type="button" className="load-earlier-btn" onClick={() => setVisibleLimit(v => v + 50)}>
+              Load earlier messages ({hiddenCount} more)
+            </button>
+          )}
+          {renderedMessages.map(message => {
             const mediaUrl = mediaUrls[message.id]
             const fileMeta = message.fileMeta
             const previewKind = fileMeta ? inferPreviewKind(fileMeta.mimeType, fileMeta.name) : 'file'
@@ -2668,6 +2946,7 @@ function App() {
                       <div className="message-actions">
                         <button type="button" title="React" aria-label="Add reaction" onClick={() => setReactionPickerId(v => v === message.id ? null : message.id)}><SmilePlus size={13} /></button>
                         <button type="button" title="Reply" aria-label="Reply to message" onClick={() => { setEditingMessageId(null); setReplyTarget({ id: message.id, sender: message.sender, preview: fileMeta ? fileMeta.name : message.text.slice(0, 80), isMedia: Boolean(fileMeta) }) }}><CornerUpLeft size={13} /></button>
+                        <button type="button" title={pinnedMessage?.id === message.id ? 'Unpin' : 'Pin'} aria-label="Pin message" onClick={() => togglePinMessage(message)}><Pin size={13} /></button>
                         {isMine && !fileMeta && <button type="button" title="Edit" aria-label="Edit message" onClick={() => startEditMessage(message)}><Pencil size={13} /></button>}
                         {isMine && <button type="button" title="Delete" aria-label="Delete message" onClick={() => deleteOwnMessage(message)}><Trash2 size={13} /></button>}
                       </div>
@@ -2957,16 +3236,36 @@ function App() {
                   </div>
                 </div>
                 <div className="setting-group">
-                  <label>Notifications</label>
+                  <label htmlFor="pref-vault-passphrase">Zero-knowledge vault passphrase (optional)</label>
+                  <div className="pin-row">
+                    <input
+                      id="pref-vault-passphrase"
+                      type="password"
+                      value={vaultPassphraseDraft}
+                      onChange={e => setVaultPassphraseDraft(e.target.value)}
+                      placeholder={vaultPassphraseActive ? 'Active — enter new to replace' : 'Server-blind passphrase'}
+                    />
+                    <button type="button" className="secondary-button" onClick={saveCustomVaultPassphrase}>Set</button>
+                    {vaultPassphraseActive && <button type="button" className="secondary-button" onClick={clearCustomVaultPassphrase}>Off</button>}
+                  </div>
+                </div>
+                <div className="setting-group">
+                  <label>Notifications &amp; Push</label>
                   <button
                     type="button"
                     className="secondary-button notif-button"
                     onClick={async () => {
-                      const perm = await requestNotificationPermission()
-                      setNotifState(perm)
+                      if (sessionTokenRef.current && apiBaseRef.current) {
+                        const res = await subscribeWebPush(apiBaseRef.current, sessionTokenRef.current)
+                        setPushStatus(res)
+                        setNotifState(typeof Notification === 'undefined' ? 'unsupported' : Notification.permission)
+                      } else {
+                        const perm = await requestNotificationPermission()
+                        setNotifState(perm)
+                      }
                     }}
                   >
-                    {notifState === 'granted' ? <><Bell size={15} /> Browser alerts enabled</> : notifState === 'denied' ? <><BellOff size={15} /> Blocked in browser settings</> : notifState === 'unsupported' ? 'Not supported in this browser' : <><Bell size={15} /> Enable browser alerts</>}
+                    {pushStatus === 'subscribed' ? <><Bell size={15} /> Background Web Push enabled</> : notifState === 'granted' ? <><Bell size={15} /> Browser alerts enabled</> : notifState === 'denied' ? <><BellOff size={15} /> Blocked in browser settings</> : notifState === 'unsupported' ? 'Not supported in this browser' : <><Bell size={15} /> Enable alerts &amp; Web Push</>}
                   </button>
                 </div>
               </div>
@@ -2975,16 +3274,28 @@ function App() {
         </div>
       )}
 
+      {showSpace && (
+        <SpaceDrawer
+          space={space}
+          persisted={profilePersistence}
+          saving={spaceSaving}
+          onSave={saveSharedSpace}
+          onClose={() => setShowSpace(false)}
+        />
+      )}
+
       {showGallery && (
         <MediaGalleryDrawer
           items={galleryItems}
           mediaUrls={mediaUrls}
           driveEnabled={driveEnabled}
+          quota={driveQuota}
           senderName={id => profiles[id] || id}
           onLoadDrive={id => {
             const target = messages.find(m => m.id === id)
             if (target) loadDriveMedia(target)
           }}
+          onDeleteMedia={deleteMediaFromDrive}
           onClose={() => setShowGallery(false)}
         />
       )}
