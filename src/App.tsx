@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, CheckCheck, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, LockKeyhole, LogOut, Maximize2, Mic, MicOff, Moon, Paperclip, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
+import { ArrowUp, CheckCheck, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, LockKeyhole, LogOut, Maximize2, Mic, MicOff, Moon, Paperclip, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, UserCog, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
 import {
   FILE_CHUNK_SIZE,
   MEDIA_DB_MAX_BYTES,
@@ -21,7 +21,26 @@ import {
 const DRIVE_AUTO_PREVIEW_MAX_BYTES = 10 * 1024 * 1024
 
 type Role = 'Administrator' | 'Standard User'
-type User = { username: 'Admin' | 'Penguin'; role: Role }
+type AccountId = 'Admin' | 'Penguin'
+type User = { username: AccountId; role: Role }
+type ProfileMap = Record<AccountId, string>
+
+const DEFAULT_PROFILES: ProfileMap = {
+  Admin: 'Admin',
+  Penguin: 'Penguin',
+}
+
+function extractProfileNames(raw: unknown): ProfileMap | null {
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, { displayName?: unknown }>
+  const adminName = typeof record.Admin?.displayName === 'string' && record.Admin.displayName.trim()
+    ? record.Admin.displayName.trim()
+    : 'Admin'
+  const penguinName = typeof record.Penguin?.displayName === 'string' && record.Penguin.displayName.trim()
+    ? record.Penguin.displayName.trim()
+    : 'Penguin'
+  return { Admin: adminName, Penguin: penguinName }
+}
 type Message = {
   id: string
   sender: 'Admin' | 'Penguin'
@@ -231,7 +250,17 @@ function App() {
   const [user, setUser] = useState<User | null>(
     initialSession.current ? { username: initialSession.current.username, role: initialSession.current.role } : null,
   )
-  const [pendingLogin, setPendingLogin] = useState<User | null>(null)
+  const [pendingLogin, setPendingLogin] = useState<{ username: string } | null>(null)
+  const [profiles, setProfiles] = useState<ProfileMap>(DEFAULT_PROFILES)
+  const [profilePersistence, setProfilePersistence] = useState<'drive' | 'session'>('session')
+  const [showProfileSettings, setShowProfileSettings] = useState(false)
+  const [profileDisplayName, setProfileDisplayName] = useState('')
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('')
+  const [newPasswordInput, setNewPasswordInput] = useState('')
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('')
+  const [profileBusy, setProfileBusy] = useState(false)
+  const [profileError, setProfileError] = useState('')
+  const [profileSuccess, setProfileSuccess] = useState('')
   const [signingIn, setSigningIn] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -362,7 +391,7 @@ function App() {
   useEffect(() => {
     if (!activeUsername) return
     const usernameValue = activeUsername
-    const partnerName = partnerOfUser(usernameValue)
+    let partnerName: AccountId = normalizeUsername(usernameValue) === 'Penguin' ? 'Admin' : 'Penguin'
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let disposed = false
@@ -581,22 +610,31 @@ function App() {
         try { message = JSON.parse(event.data) } catch { return }
 
         if (message.type === 'registered') {
+          const canonicalUser: AccountId = message.user === 'Admin' || message.user === 'Penguin'
+            ? message.user
+            : normalizeUsername(usernameValue) ?? 'Admin'
+          partnerName = partnerOfUser(canonicalUser)
           setConnectionStatus('Connected')
           setDeliveryError('')
           setAuthError('')
           setSigningIn(false)
           const resolvedRole: Role = message.role === 'Administrator' || message.role === 'Standard User'
             ? message.role
-            : ACCOUNTS[usernameValue].role
+            : ACCOUNTS[canonicalUser].role
+          const serverProfiles = extractProfileNames(message.profiles)
+          if (serverProfiles) setProfiles(serverProfiles)
+          if (message.profilePersistence === 'drive' || message.profilePersistence === 'session') {
+            setProfilePersistence(message.profilePersistence)
+          }
           setUser(current => (
-            current && current.username === usernameValue && current.role === resolvedRole
+            current && current.username === canonicalUser && current.role === resolvedRole
               ? current
-              : { username: usernameValue, role: resolvedRole }
+              : { username: canonicalUser, role: resolvedRole }
           ))
           setPendingLogin(null)
           if (typeof message.token === 'string' && message.token) {
             sessionTokenRef.current = message.token
-            saveSession({ username: usernameValue, role: resolvedRole, token: message.token })
+            saveSession({ username: canonicalUser, role: resolvedRole, token: message.token })
             passwordRef.current = ''
           }
           const isDriveOn = Boolean(message.driveEnabled && typeof message.storageKey === 'string' && message.storageKey)
@@ -617,6 +655,10 @@ function App() {
           setPassword('')
           await sendKeyExchange(socket, true)
         }
+        if (message.type === 'profile_updated') {
+          const serverProfiles = extractProfileNames(message.profiles)
+          if (serverProfiles) setProfiles(serverProfiles)
+        }
         if (message.type === 'auth_error') {
           disposed = true
           clearSession()
@@ -633,6 +675,8 @@ function App() {
           setUser(null)
         }
         if (message.type === 'presence') {
+          const serverProfiles = extractProfileNames(message.profiles)
+          if (serverProfiles) setProfiles(serverProfiles)
           const isOnline = Boolean(message.online)
           partnerOnlineRef.current = isOnline
           setConnectionStatus(isOnline ? 'Partner online' : 'Partner offline')
@@ -896,18 +940,136 @@ function App() {
       setAuthError(secureContextError())
       return
     }
-    const normalized = normalizeUsername(username)
-    if (!normalized || !password) {
+    const trimmed = username.trim()
+    if (!trimmed || !password) {
       setAuthError('Invalid username or password.')
       return
     }
-    const account = ACCOUNTS[normalized]
     clearSession()
     passwordRef.current = password
     sessionTokenRef.current = ''
     setAuthError('')
     setSigningIn(true)
-    setPendingLogin({ username: normalized, role: account.role })
+    setPendingLogin({ username: trimmed })
+  }
+
+  const openProfileSettings = () => {
+    if (!user) return
+    setShowDeviceSettings(false)
+    setProfileDisplayName(profiles[user.username])
+    setCurrentPasswordInput('')
+    setNewPasswordInput('')
+    setConfirmPasswordInput('')
+    setProfileError('')
+    setProfileSuccess('')
+    setShowProfileSettings(true)
+  }
+
+  const saveDisplayName = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!user || profileBusy) return
+    const trimmed = profileDisplayName.trim()
+    if (!trimmed) {
+      setProfileError('Display name cannot be empty.')
+      setProfileSuccess('')
+      return
+    }
+    if (trimmed.length > 32) {
+      setProfileError('Display name must be 32 characters or fewer.')
+      setProfileSuccess('')
+      return
+    }
+    if (!sessionTokenRef.current || !apiBaseRef.current) {
+      setProfileError('Not connected to signaling server yet.')
+      setProfileSuccess('')
+      return
+    }
+    setProfileBusy(true)
+    setProfileError('')
+    setProfileSuccess('')
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/profile`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionTokenRef.current}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ displayName: trimmed }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setProfileError(data.error || 'Could not update display name.')
+        return
+      }
+      const nextProfiles = extractProfileNames(data.profiles)
+      if (nextProfiles) setProfiles(nextProfiles)
+      if (data.persisted === 'drive' || data.persisted === 'session') setProfilePersistence(data.persisted)
+      setProfileDisplayName(data.displayName || trimmed)
+      setProfileSuccess('Display name updated.')
+    } catch {
+      setProfileError('Network error while updating display name.')
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  const saveNewPassword = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!user || profileBusy) return
+    if (!currentPasswordInput) {
+      setProfileError('Enter your current password.')
+      setProfileSuccess('')
+      return
+    }
+    if (newPasswordInput.length < 6) {
+      setProfileError('New password must be at least 6 characters.')
+      setProfileSuccess('')
+      return
+    }
+    if (newPasswordInput !== confirmPasswordInput) {
+      setProfileError('New password and confirmation do not match.')
+      setProfileSuccess('')
+      return
+    }
+    if (!sessionTokenRef.current || !apiBaseRef.current) {
+      setProfileError('Not connected to signaling server yet.')
+      setProfileSuccess('')
+      return
+    }
+    setProfileBusy(true)
+    setProfileError('')
+    setProfileSuccess('')
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/profile`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionTokenRef.current}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          currentPassword: currentPasswordInput,
+          newPassword: newPasswordInput,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setProfileError(data.error || 'Could not update password.')
+        return
+      }
+      if (typeof data.token === 'string' && data.token) {
+        sessionTokenRef.current = data.token
+        saveSession({ username: user.username, role: user.role, token: data.token })
+      }
+      if (data.persisted === 'drive' || data.persisted === 'session') setProfilePersistence(data.persisted)
+      setCurrentPasswordInput('')
+      setNewPasswordInput('')
+      setConfirmPasswordInput('')
+      setProfileSuccess('Password updated. Other logged-in devices will need to sign in again.')
+    } catch {
+      setProfileError('Network error while updating password.')
+    } finally {
+      setProfileBusy(false)
+    }
   }
 
   const handleLogout = () => {
@@ -949,6 +1111,12 @@ function App() {
     mediaUrlsRef.current = {}
     setMediaUrls({})
     setShowDeviceSettings(false)
+    setShowProfileSettings(false)
+    setProfileError('')
+    setProfileSuccess('')
+    setCurrentPasswordInput('')
+    setNewPasswordInput('')
+    setConfirmPasswordInput('')
     setDeliveryError('')
     setAuthError('')
     setSigningIn(false)
@@ -1599,7 +1767,7 @@ function App() {
           context.fillStyle = '#f4f5f7'
           context.font = '600 36px Arial'
           context.textAlign = 'center'
-          context.fillText(partner, 640, 360)
+          context.fillText(profiles[partner] || partner, 640, 360)
         }
 
         const pipWidth = 320
@@ -1616,7 +1784,7 @@ function App() {
           context.fillStyle = '#f4f5f7'
           context.font = '600 24px Arial'
           context.textAlign = 'center'
-          context.fillText(user.username, pipX + pipWidth / 2, pipY + pipHeight / 2)
+          context.fillText(profiles[user.username] || user.username, pipX + pipWidth / 2, pipY + pipHeight / 2)
         }
 
         recordingAnimationRef.current = requestAnimationFrame(drawFrame)
@@ -1833,18 +2001,22 @@ function App() {
   }
 
   const partner = user.username === 'Admin' ? 'Penguin' : 'Admin'
+  const myDisplayName = profiles[user.username] || user.username
+  const partnerDisplayName = profiles[partner] || partner
+  const myInitial = (myDisplayName[0] || user.username[0] || 'U').toUpperCase()
+  const partnerInitial = (partnerDisplayName[0] || partner[0] || 'P').toUpperCase()
 
   return (
     <main className="app-shell">
       <aside className="sidebar">
         <div className="brand-mini"><div className="brand-mark small"><LockKeyhole size={19} /></div><strong>Pengi<span>Verse</span></strong></div>
         <div className="profile-card">
-          <div className="avatar">{user.username[0]}</div>
-          <div><strong>{user.username}</strong><p><span className="online-dot" /> Available</p></div>
+          <div className="avatar">{myInitial}</div>
+          <div><strong>{myDisplayName}</strong><p><span className="online-dot" /> Available</p></div>
         </div>
         <div className="connection-card">
           <div className="connection-icon"><Phone size={18} /></div>
-          <div><strong>{partner}</strong><p>{connectionStatus}</p></div>
+          <div><strong>{partnerDisplayName}</strong><p>{connectionStatus}</p></div>
         </div>
         <div className="side-actions">
           <button onClick={() => startCall('video')}><Video size={18} /> Video call</button>
@@ -1859,6 +2031,7 @@ function App() {
           </div>
         )}
         <div className="sidebar-footer">
+          <button onClick={openProfileSettings} title="Account settings" aria-label="Account settings"><UserCog size={16} /></button>
           <button onClick={exportHistory} title="Export chat" aria-label="Export chat"><Upload size={16} /></button>
           <label title="Import chat" aria-label="Import chat"><History size={16} /><input type="file" accept="application/json" onChange={importHistory} /></label>
           <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme" aria-label="Toggle theme">{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
@@ -1881,8 +2054,8 @@ function App() {
           </div>
         )}
         <header className="chat-header">
-          <div><div className="avatar small-avatar">{partner[0]}</div><div><strong>{partner}</strong><p><span className="online-dot" /> Secure connection</p></div></div>
-          <div className="header-actions"><button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={18} /></button><button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={18} /></button><button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={18} /></button></div>
+          <div><div className="avatar small-avatar">{partnerInitial}</div><div><strong>{partnerDisplayName}</strong><p><span className="online-dot" /> Secure connection</p></div></div>
+          <div className="header-actions"><button aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={18} /></button><button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={18} /></button><button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={18} /></button><button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={18} /></button></div>
         </header>
 
         {callActive && (
@@ -1890,7 +2063,7 @@ function App() {
             <video ref={remoteVideo} className="remote-video" autoPlay playsInline onLoadedMetadata={() => setRemoteVideoReady(true)} />
             {!remoteVideoReady && remoteStream && <div className="video-loading">Waiting for remote video…</div>}
             {(!remoteStream || callMode === 'audio') && (
-              <div className="remote-placeholder"><div className="placeholder-avatar">{partner[0]}</div><strong>{partner}</strong><span>{callMode === 'audio' ? 'Audio call connected' : 'Waiting for camera'}</span></div>
+              <div className="remote-placeholder"><div className="placeholder-avatar">{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'Audio call connected' : 'Waiting for camera'}</span></div>
             )}
 
             <div className="call-topbar">
@@ -1906,8 +2079,8 @@ function App() {
             )}
 
             <div className="local-preview">
-              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className="placeholder-avatar small-placeholder">{user.username[0]}</div><span>Camera off</span></div>}
-              <div className="local-name">{user.username}</div>
+              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className="placeholder-avatar small-placeholder">{myInitial}</div><span>Camera off</span></div>}
+              <div className="local-name">{myDisplayName}</div>
             </div>
 
             <div className="call-controls">
@@ -1925,8 +2098,8 @@ function App() {
 
         {incomingCall && (
           <div className="incoming-call" role="dialog" aria-label="Incoming call">
-            <div className="incoming-avatar">{partner[0]}</div>
-            <div className="incoming-copy"><strong>{partner}</strong><p>Incoming {callMode} call</p></div>
+            <div className="incoming-avatar">{partnerInitial}</div>
+            <div className="incoming-copy"><strong>{partnerDisplayName}</strong><p>Incoming {callMode} call</p></div>
             <div className="incoming-actions">
               <button className="decline-call" aria-label="Reject call" title="Reject call" onClick={() => { if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_reject', to: partner })); pendingOfferRef.current = null; pendingIceRef.current = []; setIncomingCall(false); setCallStatus('Call ended') }}><PhoneOff size={18} /></button>
               <button className="accept-call" aria-label="Accept call" title="Accept call" onClick={() => { setIncomingCall(false); setCallStatus('Connecting…'); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_accept', to: partner })); startCall(pendingOfferRef.current?.mode ?? callMode) }}><Phone size={18} /></button>
@@ -1944,7 +2117,7 @@ function App() {
             const isTransferring = Boolean(message.transferDirection)
             return (
               <div key={message.id} className={`message-row ${message.sender === user.username ? 'sent' : 'received'}`}>
-                {message.sender !== user.username && <div className="message-avatar">{message.sender[0]}</div>}
+                {message.sender !== user.username && <div className="message-avatar">{((profiles[message.sender] || message.sender)[0] || '?').toUpperCase()}</div>}
                 <div className="message-content">
                   <div className="bubble">
                     {fileMeta ? (
@@ -2020,6 +2193,87 @@ function App() {
           <button aria-label="Send message" title="Send message" className="send-button" onClick={sendMessage} disabled={!draft.trim()}><ArrowUp size={18} /></button>
         </footer>
       </section>
+
+      {showProfileSettings && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Account settings" onClick={e => { if (e.target === e.currentTarget) setShowProfileSettings(false) }}>
+          <div className="profile-settings-panel">
+            <div className="settings-header">
+              <h2>Account Settings</h2>
+              <button className="close-button" aria-label="Close account settings" title="Close account settings" onClick={() => setShowProfileSettings(false)}><X size={18} /></button>
+            </div>
+            <div className="settings-content">
+              <p className="profile-storage-note">
+                {profilePersistence === 'drive'
+                  ? 'Changes are saved encrypted to Google Drive and persist across restarts.'
+                  : 'Google Drive is not yet connected: changes apply immediately and persist locally until the server restarts.'}
+              </p>
+              {profileError && <p className="auth-error profile-feedback">{profileError}</p>}
+              {profileSuccess && <p className="profile-success profile-feedback">{profileSuccess}</p>}
+
+              <form className="profile-form" onSubmit={saveDisplayName}>
+                <div className="setting-group">
+                  <label htmlFor="profile-display-name">Display name (also usable at login)</label>
+                  <input
+                    id="profile-display-name"
+                    value={profileDisplayName}
+                    onChange={e => setProfileDisplayName(e.target.value)}
+                    placeholder={user.username}
+                    maxLength={32}
+                    disabled={profileBusy}
+                  />
+                </div>
+                <button className="primary-button compact-button" type="submit" disabled={profileBusy}>
+                  {profileBusy ? 'Saving…' : 'Save name'}
+                </button>
+              </form>
+
+              <div className="profile-divider" />
+
+              <form className="profile-form" onSubmit={saveNewPassword}>
+                <div className="setting-group">
+                  <label htmlFor="profile-current-password">Current password</label>
+                  <input
+                    id="profile-current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPasswordInput}
+                    onChange={e => setCurrentPasswordInput(e.target.value)}
+                    placeholder="Enter current password"
+                    disabled={profileBusy}
+                  />
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="profile-new-password">New password</label>
+                  <input
+                    id="profile-new-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPasswordInput}
+                    onChange={e => setNewPasswordInput(e.target.value)}
+                    placeholder="At least 6 characters"
+                    disabled={profileBusy}
+                  />
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="profile-confirm-password">Confirm new password</label>
+                  <input
+                    id="profile-confirm-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPasswordInput}
+                    onChange={e => setConfirmPasswordInput(e.target.value)}
+                    placeholder="Re-enter new password"
+                    disabled={profileBusy}
+                  />
+                </div>
+                <button className="primary-button compact-button" type="submit" disabled={profileBusy}>
+                  {profileBusy ? 'Updating…' : 'Update password'}
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showDeviceSettings && (
         <div className="device-settings-panel">

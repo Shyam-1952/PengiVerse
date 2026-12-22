@@ -1,8 +1,13 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import http from 'node:http'
-import { URL } from 'node:url'
+import path from 'node:path'
+import { fileURLToPath, URL } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { DriveStorage, sanitizeMediaId } from './drive.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const LOCAL_PROFILES_PATH = process.env.LOCAL_PROFILES_PATH || path.join(__dirname, 'data', 'profiles.json')
 
 const port = Number(process.env.PORT || 8080)
 if (!process.env.ADMIN_PASSWORD || !process.env.PENGUIN_PASSWORD) {
@@ -23,10 +28,146 @@ const accounts = {
   Admin: { password: process.env.ADMIN_PASSWORD, role: 'Administrator' },
   Penguin: { password: process.env.PENGUIN_PASSWORD, role: 'Standard User' },
 }
+const ACCOUNT_IDS = ['Admin', 'Penguin']
 const users = new Map()
 
+const hashPassword = plain => {
+  const salt = crypto.randomBytes(16)
+  const derived = crypto.scryptSync(String(plain), salt, 64)
+  return `${salt.toString('hex')}:${derived.toString('hex')}`
+}
+
+const verifyPasswordHash = (plain, stored) => {
+  if (typeof plain !== 'string' || typeof stored !== 'string') return false
+  const parts = stored.split(':')
+  if (parts.length !== 2) return false
+  const [saltHex, hashHex] = parts
+  if (!saltHex || !hashHex) return false
+  try {
+    const salt = Buffer.from(saltHex, 'hex')
+    const expected = Buffer.from(hashHex, 'hex')
+    if (salt.length < 8 || expected.length !== 64) return false
+    const actual = crypto.scryptSync(plain, salt, expected.length)
+    return crypto.timingSafeEqual(actual, expected)
+  } catch {
+    return false
+  }
+}
+
+const constantTimeStringEqual = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const hashA = crypto.createHash('sha256').update(a).digest()
+  const hashB = crypto.createHash('sha256').update(b).digest()
+  return crypto.timingSafeEqual(hashA, hashB)
+}
+
+const defaultProfile = id => ({
+  displayName: id,
+  passwordHash: null,
+  passwordChangedAt: 0,
+  updatedAt: 0,
+})
+
+const sanitizeDisplayName = raw => {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+}
+
+const profiles = {
+  Admin: defaultProfile('Admin'),
+  Penguin: defaultProfile('Penguin'),
+}
+
+const applyStoredProfiles = raw => {
+  if (!raw || typeof raw !== 'object') return
+  for (const id of ACCOUNT_IDS) {
+    const entry = raw[id]
+    if (!entry || typeof entry !== 'object') continue
+    const nextName = sanitizeDisplayName(entry.displayName)
+    if (nextName && nextName.length <= 32) profiles[id].displayName = nextName
+    if (typeof entry.passwordHash === 'string' && entry.passwordHash.includes(':')) {
+      profiles[id].passwordHash = entry.passwordHash
+    }
+    if (typeof entry.passwordChangedAt === 'number' && Number.isFinite(entry.passwordChangedAt)) {
+      profiles[id].passwordChangedAt = entry.passwordChangedAt
+    }
+    if (typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)) {
+      profiles[id].updatedAt = entry.updatedAt
+    }
+  }
+}
+
+const loadLocalProfiles = () => {
+  try {
+    if (!fs.existsSync(LOCAL_PROFILES_PATH)) return
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_PROFILES_PATH, 'utf8'))
+    applyStoredProfiles(parsed)
+  } catch (err) {
+    console.warn('Could not read local profiles cache:', err.message)
+  }
+}
+
+const saveLocalProfiles = () => {
+  try {
+    fs.mkdirSync(path.dirname(LOCAL_PROFILES_PATH), { recursive: true })
+    fs.writeFileSync(LOCAL_PROFILES_PATH, JSON.stringify(profiles, null, 2), 'utf8')
+  } catch (err) {
+    console.warn('Could not write local profiles cache:', err.message)
+  }
+}
+
+loadLocalProfiles()
+
+const profilesReady = (async () => {
+  if (!drive.isEnabled()) return
+  try {
+    const remote = await Promise.race([
+      drive.loadProfiles(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Drive profile load timed out')), 8000)),
+    ])
+    if (remote && typeof remote === 'object') {
+      applyStoredProfiles(remote)
+      saveLocalProfiles()
+    }
+  } catch (err) {
+    console.warn('Could not load profiles from Google Drive:', err.message)
+  }
+})()
+
+const publicProfiles = () => ({
+  Admin: { id: 'Admin', displayName: profiles.Admin.displayName || 'Admin', role: accounts.Admin.role },
+  Penguin: { id: 'Penguin', displayName: profiles.Penguin.displayName || 'Penguin', role: accounts.Penguin.role },
+})
+
+const resolveAccountId = raw => {
+  if (typeof raw !== 'string') return null
+  const needle = raw.trim().toLowerCase()
+  if (!needle) return null
+  for (const id of ACCOUNT_IDS) {
+    if (id.toLowerCase() === needle) return id
+  }
+  for (const id of ACCOUNT_IDS) {
+    if ((profiles[id].displayName || id).trim().toLowerCase() === needle) return id
+  }
+  return null
+}
+
+const verifyAccountPassword = (accountId, plain) => {
+  const account = accounts[accountId]
+  if (!account || typeof plain !== 'string' || !plain) return false
+  const storedHash = profiles[accountId]?.passwordHash
+  if (storedHash) return verifyPasswordHash(plain, storedHash)
+  return constantTimeStringEqual(plain, account.password)
+}
+
+const broadcastProfiles = () => {
+  const payload = { type: 'profile_updated', profiles: publicProfiles() }
+  for (const sock of users.values()) send(sock, payload)
+}
+
 const createSessionToken = (username, role) => {
-  const payload = Buffer.from(JSON.stringify({ user: username, role, exp: Date.now() + SESSION_TTL_MS })).toString('base64url')
+  const pv = profiles[username]?.passwordChangedAt || 0
+  const payload = Buffer.from(JSON.stringify({ user: username, role, pv, exp: Date.now() + SESSION_TTL_MS })).toString('base64url')
   const signature = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url')
   return `${payload}.${signature}`
 }
@@ -43,6 +184,9 @@ const verifySessionToken = token => {
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
     if (!parsed || !accounts[parsed.user] || typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null
+    const minPv = profiles[parsed.user]?.passwordChangedAt || 0
+    const tokenPv = typeof parsed.pv === 'number' ? parsed.pv : 0
+    if (tokenPv < minPv) return null
     return { user: parsed.user, role: accounts[parsed.user].role }
   } catch {
     return null
@@ -106,6 +250,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname.startsWith('/api/')) {
+    await profilesReady
     const session = authenticateHttp(req)
     if (!session) {
       sendJson(res, 401, { error: 'Unauthorized' })
@@ -114,6 +259,119 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/drive/status') {
       sendJson(res, 200, { enabled: drive.isEnabled() })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/profile') {
+      sendJson(res, 200, {
+        user: session.user,
+        role: session.role,
+        displayName: profiles[session.user].displayName,
+        profiles: publicProfiles(),
+        persisted: drive.isEnabled() ? 'drive' : 'session',
+      })
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/profile') {
+      let body
+      try {
+        const rawBody = await readRequestBody(req, 16 * 1024)
+        body = JSON.parse(rawBody.toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body' })
+        return
+      }
+
+      const accountId = session.user
+      const partnerId = partnerOf(accountId)
+      const hasName = Object.prototype.hasOwnProperty.call(body, 'displayName')
+      const hasPassword = Object.prototype.hasOwnProperty.call(body, 'newPassword') && body.newPassword !== ''
+      if (!hasName && !hasPassword) {
+        sendJson(res, 400, { error: 'Provide a new display name or password.' })
+        return
+      }
+
+      const prevProfile = { ...profiles[accountId] }
+      let nextName = prevProfile.displayName
+      let passwordChanged = false
+
+      if (hasName) {
+        nextName = sanitizeDisplayName(body.displayName)
+        if (!nextName) {
+          sendJson(res, 400, { error: 'Display name cannot be empty.' })
+          return
+        }
+        if (nextName.length > 32) {
+          sendJson(res, 400, { error: 'Display name must be 32 characters or fewer.' })
+          return
+        }
+        const lower = nextName.toLowerCase()
+        if (lower === partnerId.toLowerCase() || lower === (profiles[partnerId].displayName || partnerId).toLowerCase()) {
+          sendJson(res, 409, { error: 'That name is already used by your partner.' })
+          return
+        }
+      }
+
+      if (hasPassword) {
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
+        if (!currentPassword) {
+          sendJson(res, 400, { error: 'Enter your current password to set a new one.' })
+          return
+        }
+        if (!verifyAccountPassword(accountId, currentPassword)) {
+          console.warn(`Profile password change rejected: reason=invalid_current_password user=${accountId}`)
+          sendJson(res, 403, { error: 'Current password is incorrect.' })
+          return
+        }
+        if (newPassword.length < 6) {
+          sendJson(res, 400, { error: 'New password must be at least 6 characters.' })
+          return
+        }
+        if (newPassword.length > 128) {
+          sendJson(res, 400, { error: 'New password must be 128 characters or fewer.' })
+          return
+        }
+        profiles[accountId] = {
+          ...profiles[accountId],
+          passwordHash: hashPassword(newPassword),
+          passwordChangedAt: Math.max(Date.now(), (prevProfile.passwordChangedAt || 0) + 1),
+          updatedAt: Date.now(),
+        }
+        passwordChanged = true
+      }
+
+      if (hasName) {
+        profiles[accountId] = {
+          ...profiles[accountId],
+          displayName: nextName,
+          updatedAt: Date.now(),
+        }
+      }
+
+      try {
+        if (drive.isEnabled()) {
+          await drive.saveProfiles(profiles)
+        }
+        saveLocalProfiles()
+      } catch (err) {
+        profiles[accountId] = prevProfile
+        sendJson(res, 502, { error: err.message || 'Failed to save profile changes to Google Drive.' })
+        return
+      }
+
+      const newToken = passwordChanged ? createSessionToken(accountId, session.role) : undefined
+      broadcastProfiles()
+      sendJson(res, 200, {
+        ok: true,
+        user: accountId,
+        displayName: profiles[accountId].displayName,
+        profiles: publicProfiles(),
+        persisted: drive.isEnabled() ? 'drive' : 'session',
+        passwordChanged,
+        ...(newToken ? { token: newToken } : {}),
+      })
       return
     }
 
@@ -201,39 +459,59 @@ const partnerOf = username => username === 'Admin' ? 'Penguin' : 'Admin'
 wss.on('connection', socket => {
   let user = null
 
-  socket.on('message', raw => {
+  socket.on('message', async raw => {
     let message
     try { message = JSON.parse(raw.toString()) } catch { send(socket, { type: 'error', error: 'Invalid message format' }); return }
 
     if (message.type === 'register') {
-      const account = accounts[message.user]
+      await profilesReady
+      if (socket.readyState !== 1) return
+      const accountId = resolveAccountId(message.user)
+      const account = accountId ? accounts[accountId] : null
       const tokenSession = message.token ? verifySessionToken(message.token) : null
-      const validPassword = Boolean(account && message.password && message.password === account.password)
-      const validToken = Boolean(account && tokenSession && tokenSession.user === message.user)
+      const validPassword = Boolean(accountId && message.password && verifyAccountPassword(accountId, message.password))
+      const validToken = Boolean(accountId && tokenSession && tokenSession.user === accountId)
       if (!validPassword && !validToken) {
+        const reason = !accountId ? 'unknown_user' : message.token ? 'invalid_token' : 'invalid_password'
+        console.warn(`Auth rejected: reason=${reason}${accountId ? ` user=${accountId}` : ''}`)
         send(socket, {
           type: 'auth_error',
-          error: message.token ? 'Session expired. Please sign in again.' : 'Unauthorized user',
+          error: message.token ? 'Session expired. Please sign in again.' : 'Invalid username or password',
         })
         socket.close(4001, 'Unauthorized')
         return
       }
       if (user && users.get(user) === socket) users.delete(user)
-      user = message.user
+      user = accountId
       users.set(user, socket)
       const token = createSessionToken(user, account.role)
       send(socket, {
         type: 'registered',
         user,
+        displayName: profiles[user].displayName,
+        profiles: publicProfiles(),
         role: account.role,
         token,
         driveEnabled: drive.isEnabled(),
+        profilePersistence: drive.isEnabled() ? 'drive' : 'session',
         ...(drive.isEnabled() ? { storageKey: storageKeyBase64 } : {}),
       })
-      send(socket, { type: 'presence', user: partnerOf(user), online: users.has(partnerOf(user)) })
+      send(socket, {
+        type: 'presence',
+        user: partnerOf(user),
+        displayName: profiles[partnerOf(user)].displayName,
+        profiles: publicProfiles(),
+        online: users.has(partnerOf(user)),
+      })
       const partnerSocket = users.get(partnerOf(user))
       if (partnerSocket) {
-        send(partnerSocket, { type: 'presence', user, online: true })
+        send(partnerSocket, {
+          type: 'presence',
+          user,
+          displayName: profiles[user].displayName,
+          profiles: publicProfiles(),
+          online: true,
+        })
       }
       return
     }

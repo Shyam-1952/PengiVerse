@@ -4,6 +4,7 @@ const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3'
 const APP_FOLDER_NAME = 'PengiVerse'
 const MEDIA_FOLDER_NAME = 'media'
 const MESSAGES_FILE_NAME = 'messages.json'
+const PROFILES_FILE_NAME = 'profiles.json'
 const MAX_MESSAGES_STORED = 5000
 
 export class DriveStorage {
@@ -24,7 +25,9 @@ export class DriveStorage {
     this.userFolderCache = new Map()
     this.folderPromises = new Map()
     this.messagesFileId = ''
+    this.profilesFileId = ''
     this.writeQueue = Promise.resolve()
+    this.profilesWriteQueue = Promise.resolve()
     this.mediaFileIdCache = new Map()
   }
 
@@ -135,6 +138,54 @@ export class DriveStorage {
     })
     this.messagesFileId = fileId
     return fileId
+  }
+
+  async ensureProfilesFile() {
+    if (this.profilesFileId) return this.profilesFileId
+    const parent = await this.ensureAppFolder()
+    const existing = await this.findFile(PROFILES_FILE_NAME, parent, '')
+    if (existing) {
+      this.profilesFileId = existing
+      return existing
+    }
+    const fileId = await this.uploadMultipart({
+      name: PROFILES_FILE_NAME,
+      mimeType: 'application/json',
+      parentId: parent,
+      body: Buffer.from('{}', 'utf8'),
+    })
+    this.profilesFileId = fileId
+    return fileId
+  }
+
+  async loadProfiles() {
+    if (!this.isEnabled()) return null
+    const fileId = await this.ensureProfilesFile()
+    const res = await this.driveFetch(`${this.apiBase}/files/${encodeURIComponent(fileId)}?alt=media`)
+    if (res.status === 404) {
+      this.profilesFileId = ''
+      return {}
+    }
+    if (!res.ok) throw new Error(`Drive profiles read failed (${res.status})`)
+    const text = await res.text()
+    try {
+      const parsed = JSON.parse(text)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+
+  saveProfiles(profiles) {
+    if (!this.isEnabled()) return Promise.resolve(false)
+    const snapshot = JSON.stringify(profiles, null, 2)
+    const job = this.profilesWriteQueue.then(async () => {
+      const fileId = await this.ensureProfilesFile()
+      await this.updateFileContent(fileId, Buffer.from(snapshot, 'utf8'), 'application/json')
+      return true
+    })
+    this.profilesWriteQueue = job.catch(() => undefined)
+    return job
   }
 
   async ensureUserBoxFolder(user, box) {
@@ -249,6 +300,11 @@ export class DriveStorage {
     if (res.status === 404 && fileId === this.messagesFileId) {
       this.messagesFileId = ''
       const recreated = await this.ensureMessagesFile()
+      return this.updateFileContent(recreated, buf, mimeType)
+    }
+    if (res.status === 404 && fileId === this.profilesFileId) {
+      this.profilesFileId = ''
+      const recreated = await this.ensureProfilesFile()
       return this.updateFileContent(recreated, buf, mimeType)
     }
     if (!res.ok) {
