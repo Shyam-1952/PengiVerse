@@ -1,5 +1,29 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, CheckCheck, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, LockKeyhole, LogOut, Maximize2, Mic, MicOff, Moon, Paperclip, Phone, PhoneOff, ScreenShare, Settings2, Sun, SwitchCamera, Upload, UserCog, Video, VideoOff, Volume2, Wifi, X } from 'lucide-react'
+import { ArrowUp, Bell, BellOff, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, Paperclip, Pencil, Phone, PhoneOff, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import {
+  ACCENT_PRESETS,
+  DISAPPEARING_OPTIONS,
+  QUICK_REACTIONS,
+  WALLPAPER_PRESETS,
+  applyThemePreferences,
+  formatDisappearingLabel,
+  hashPin,
+  isExpiredMessage,
+  loadLocalPreferences,
+  loadLockSettings,
+  notifyUser,
+  requestNotificationPermission,
+  saveLocalPreferences,
+  saveLockSettings,
+  startRingtone,
+  type AccentId,
+  type LockSettings,
+  type ReactionMap,
+  type ReplyRef,
+  type UserPreferences,
+  type WallpaperId,
+} from './enhancements'
+import { CallChatDrawer, LockOverlay, MediaGalleryDrawer } from './Overlays'
 import {
   FILE_CHUNK_SIZE,
   MEDIA_DB_MAX_BYTES,
@@ -53,11 +77,17 @@ type Message = {
   iv?: string
   localCipher?: string
   localIv?: string
-  status?: 'sending' | 'delivered' | 'failed'
+  status?: 'sending' | 'delivered' | 'read' | 'failed'
+  readAt?: number
   fileMeta?: FileMeta
   transferProgress?: number
   transferDirection?: 'sending' | 'receiving'
   driveStored?: boolean
+  replyTo?: ReplyRef
+  reactions?: ReactionMap
+  editedAt?: number
+  deleted?: boolean
+  expiresAt?: number
 }
 
 const ACCOUNTS: Record<'Admin' | 'Penguin', { role: Role }> = {
@@ -161,7 +191,10 @@ async function loadMessages() {
     const tx = db.transaction('messages', 'readonly')
     const request = tx.objectStore('messages').getAll()
     request.onsuccess = () => {
-      const list = (request.result as Message[]).map((item, index) => ({ ...item, sentAt: item.sentAt ?? index }))
+      const now = Date.now()
+      const list = (request.result as Message[])
+        .filter(item => !isExpiredMessage(item.expiresAt, now))
+        .map((item, index) => ({ ...item, sentAt: item.sentAt ?? index }))
       list.sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0))
       resolve(list)
     }
@@ -272,6 +305,35 @@ function App() {
   const [showMediaMenu, setShowMediaMenu] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [driveEnabled, setDriveEnabled] = useState(false)
+  const [partnerTyping, setPartnerTyping] = useState(false)
+  const typingTimeoutRef = useRef<number | null>(null)
+  const lastTypingSentRef = useRef(0)
+  const [replyTarget, setReplyTarget] = useState<ReplyRef | null>(null)
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
+  const [reactionPickerId, setReactionPickerId] = useState<string | null>(null)
+  const [showSearch, setShowSearch] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [showGallery, setShowGallery] = useState(false)
+  const [ringtoneMuted, setRingtoneMuted] = useState(false)
+  const ringtoneStopRef = useRef<(() => void) | null>(null)
+  const [callChatOpen, setCallChatOpen] = useState(false)
+  const [callUnreadCount, setCallUnreadCount] = useState(0)
+  const callChatOpenRef = useRef(false)
+  const callActiveRef = useRef(false)
+  const [pipPos, setPipPos] = useState<{ x: number; y: number } | null>(null)
+  const pipDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
+  const callStageRef = useRef<HTMLElement>(null)
+  const localPreviewRef = useRef<HTMLDivElement>(null)
+  const [preferences, setPreferences] = useState<UserPreferences>(loadLocalPreferences)
+  const [disappearingMs, setDisappearingMs] = useState(0)
+  const disappearingMsRef = useRef(0)
+  const [lockSettings, setLockSettings] = useState<LockSettings>(loadLockSettings)
+  const [isLocked, setIsLocked] = useState(false)
+  const [lockError, setLockError] = useState('')
+  const [pinDraft, setPinDraft] = useState('')
+  const [notifState, setNotifState] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
+  )
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({})
   const mediaUrlsRef = useRef<Record<string, string>>({})
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -352,6 +414,70 @@ function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
+
+  useEffect(() => {
+    applyThemePreferences(preferences)
+    saveLocalPreferences(preferences)
+  }, [preferences])
+
+  useEffect(() => {
+    disappearingMsRef.current = disappearingMs
+  }, [disappearingMs])
+
+  useEffect(() => {
+    callChatOpenRef.current = callChatOpen
+    if (callChatOpen) setCallUnreadCount(0)
+  }, [callChatOpen])
+
+  useEffect(() => {
+    callActiveRef.current = callActive
+    if (!callActive) {
+      setCallChatOpen(false)
+      setCallUnreadCount(0)
+      setPipPos(null)
+    }
+  }, [callActive])
+
+  useEffect(() => {
+    if (incomingCall && !ringtoneMuted) {
+      ringtoneStopRef.current?.()
+      ringtoneStopRef.current = startRingtone()
+      notifyUser('PengiVerse', `Incoming ${callMode} call`, 'pengiverse-call')
+    } else {
+      ringtoneStopRef.current?.()
+      ringtoneStopRef.current = null
+    }
+    return () => {
+      ringtoneStopRef.current?.()
+      ringtoneStopRef.current = null
+    }
+  }, [incomingCall, ringtoneMuted, callMode])
+
+  useEffect(() => {
+    if (!user || !lockSettings.idleMinutes) return
+    let idleTimer: number | null = null
+    const reset = () => {
+      if (idleTimer !== null) window.clearTimeout(idleTimer)
+      idleTimer = window.setTimeout(() => setIsLocked(true), lockSettings.idleMinutes * 60_000)
+    }
+    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll']
+    events.forEach(ev => window.addEventListener(ev, reset, { passive: true }))
+    reset()
+    return () => {
+      if (idleTimer !== null) window.clearTimeout(idleTimer)
+      events.forEach(ev => window.removeEventListener(ev, reset))
+    }
+  }, [user, lockSettings.idleMinutes])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      setMessages(current => current.some(m => isExpiredMessage(m.expiresAt, now))
+        ? current.filter(m => !isExpiredMessage(m.expiresAt, now))
+        : current)
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     const usernameValue = user?.username
@@ -448,11 +574,19 @@ function App() {
           encrypted: true,
           cipher: message.payload.cipher,
           iv: message.payload.iv,
-          status: 'delivered',
+          status: message.readAt ? 'read' : 'delivered',
+          readAt: message.readAt,
+          ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+          ...(message.reactions ? { reactions: message.reactions } : {}),
+          ...(message.editedAt ? { editedAt: message.editedAt } : {}),
+          ...(message.deleted ? { deleted: true } : {}),
+          ...(message.expiresAt ? { expiresAt: message.expiresAt } : {}),
         }
         setMessages(current => current.some(item => item.id === received.id) ? current : [...current, received])
         await saveLocalEncrypted(received, text)
         retriedDecryptIdsRef.current.delete(message.id)
+        if (callActiveRef.current && !callChatOpenRef.current) setCallUnreadCount(c => c + 1)
+        notifyUser(message.from, text, 'pengiverse-msg')
         return 'ok'
       } catch {
         if (allowRetryKeyExchange && message.encScheme !== 'vault' && !retriedDecryptIdsRef.current.has(message.id)) {
@@ -516,20 +650,40 @@ function App() {
                 id: rec.id,
                 sender: rec.from,
                 senderId: rec.from,
-                text: meta.name || 'file',
+                text: rec.deleted ? '' : (meta.name || 'file'),
                 time: rec.time || '',
                 sentAt: rec.sentAt ?? Date.now(),
                 encrypted: true,
-                status: 'delivered',
-                fileMeta: meta,
+                status: rec.readAt ? 'read' : 'delivered',
+                readAt: rec.readAt,
+                fileMeta: rec.deleted ? undefined : meta,
                 driveStored: true,
+                ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
+                ...(rec.reactions ? { reactions: rec.reactions } : {}),
+                ...(rec.deleted ? { deleted: true } : {}),
+                ...(rec.expiresAt ? { expiresAt: rec.expiresAt } : {}),
               }
               hydrated.push(msg)
               await saveMessage(msg)
-              if (!mediaUrlsRef.current[rec.id] && meta.size <= DRIVE_AUTO_PREVIEW_MAX_BYTES) {
+              if (!rec.deleted && !mediaUrlsRef.current[rec.id] && meta.size <= DRIVE_AUTO_PREVIEW_MAX_BYTES) {
                 autoDownloadQueue.push({ id: rec.id, meta })
               }
             } catch { /* skip unreadable record */ }
+          } else if (rec.deleted && rec.id) {
+            const msg: Message = {
+              id: rec.id,
+              sender: rec.from,
+              senderId: rec.from,
+              text: '',
+              time: rec.time || '',
+              sentAt: rec.sentAt ?? Date.now(),
+              encrypted: true,
+              status: 'delivered',
+              deleted: true,
+              driveStored: true,
+            }
+            hydrated.push(msg)
+            await saveMessage(msg)
           } else if (rec.payload?.cipher && rec.payload?.iv && rec.encScheme === 'vault') {
             try {
               const text = await decryptText(rec.payload.cipher, rec.payload.iv, vaultKey)
@@ -543,8 +697,13 @@ function App() {
                 encrypted: true,
                 cipher: rec.payload.cipher,
                 iv: rec.payload.iv,
-                status: 'delivered',
+                status: rec.readAt ? 'read' : 'delivered',
+                readAt: rec.readAt,
                 driveStored: true,
+                ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
+                ...(rec.reactions ? { reactions: rec.reactions } : {}),
+                ...(rec.editedAt ? { editedAt: rec.editedAt } : {}),
+                ...(rec.expiresAt ? { expiresAt: rec.expiresAt } : {}),
               }
               hydrated.push(msg)
               await saveLocalEncrypted(msg, text)
@@ -623,6 +782,15 @@ function App() {
             : ACCOUNTS[canonicalUser].role
           const serverProfiles = extractProfileNames(message.profiles)
           if (serverProfiles) setProfiles(serverProfiles)
+          if (message.preferences && typeof message.preferences === 'object') {
+            setPreferences(current => ({
+              accent: ACCENT_PRESETS.some(p => p.id === message.preferences.accent) ? message.preferences.accent : current.accent,
+              wallpaper: WALLPAPER_PRESETS.some(p => p.id === message.preferences.wallpaper) ? message.preferences.wallpaper : current.wallpaper,
+            }))
+          }
+          if (message.settings && typeof message.settings.disappearingMs === 'number') {
+            setDisappearingMs(message.settings.disappearingMs)
+          }
           if (message.profilePersistence === 'drive' || message.profilePersistence === 'session') {
             setProfilePersistence(message.profilePersistence)
           }
@@ -658,6 +826,62 @@ function App() {
         if (message.type === 'profile_updated') {
           const serverProfiles = extractProfileNames(message.profiles)
           if (serverProfiles) setProfiles(serverProfiles)
+        }
+        if (message.type === 'settings_updated' && typeof message.settings?.disappearingMs === 'number') {
+          setDisappearingMs(message.settings.disappearingMs)
+        }
+        if (message.type === 'typing') {
+          setPartnerTyping(Boolean(message.active))
+          if (typingTimeoutRef.current) window.clearTimeout(typingTimeoutRef.current)
+          if (message.active) {
+            typingTimeoutRef.current = window.setTimeout(() => setPartnerTyping(false), 3500)
+          }
+          return
+        }
+        if (message.type === 'read_receipt' && Array.isArray(message.messageIds)) {
+          const readSet = new Set<string>(message.messageIds)
+          const readAt = typeof message.readAt === 'number' ? message.readAt : Date.now()
+          setMessages(current => current.map(item => readSet.has(item.id) ? { ...item, status: 'read', readAt } : item))
+          return
+        }
+        if (message.type === 'message_reaction' && message.id && message.emoji && message.from) {
+          setMessages(current => current.map(item => {
+            if (item.id !== message.id) return item
+            const nextReactions: ReactionMap = { ...(item.reactions ?? {}) }
+            const usersSet = new Set(nextReactions[message.emoji] ?? [])
+            if (message.action === 'remove') usersSet.delete(message.from)
+            else usersSet.add(message.from)
+            if (usersSet.size === 0) delete nextReactions[message.emoji]
+            else nextReactions[message.emoji] = Array.from(usersSet)
+            const updated = { ...item, reactions: nextReactions }
+            saveMessage({ ...updated, text: updated.fileMeta ? updated.text : (updated.localCipher ? 'Encrypted message' : updated.text) }).catch(() => undefined)
+            return updated
+          }))
+          return
+        }
+        if (message.type === 'message_edit' && message.id && message.payload?.cipher && message.payload?.iv) {
+          const decKey = message.encScheme === 'vault' ? storageKeyRef.current : keyRef.current
+          if (!decKey) return
+          try {
+            const nextText = await decryptText(message.payload.cipher, message.payload.iv, decKey)
+            const editedAt = typeof message.editedAt === 'number' ? message.editedAt : Date.now()
+            setMessages(current => current.map(item => {
+              if (item.id !== message.id || item.sender !== message.from) return item
+              const updated: Message = { ...item, text: nextText, cipher: message.payload.cipher, iv: message.payload.iv, editedAt }
+              saveLocalEncrypted(updated, nextText).catch(() => undefined)
+              return updated
+            }))
+          } catch { /* ignore unreadable edit */ }
+          return
+        }
+        if (message.type === 'message_delete' && message.id) {
+          setMessages(current => current.map(item => {
+            if (item.id !== message.id || item.sender !== message.from) return item
+            const updated: Message = { ...item, deleted: true, text: '', fileMeta: undefined, cipher: undefined, iv: undefined, localCipher: undefined, localIv: undefined }
+            saveMessage(updated).catch(() => undefined)
+            return updated
+          }))
+          return
         }
         if (message.type === 'auth_error') {
           disposed = true
@@ -711,9 +935,13 @@ function App() {
               status: 'delivered',
               fileMeta: meta,
               driveStored: true,
+              ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+              ...(message.expiresAt ? { expiresAt: message.expiresAt } : {}),
             }
             setMessages(current => current.some(item => item.id === received.id) ? current : [...current, received])
             await saveMessage(received)
+            if (callActiveRef.current && !callChatOpenRef.current) setCallUnreadCount(c => c + 1)
+            notifyUser(message.from, `Sent ${meta.name}`, 'pengiverse-msg')
             if (meta.size <= DRIVE_AUTO_PREVIEW_MAX_BYTES) {
               await fetchAndDecryptDriveMedia(received.id, meta)
             }
@@ -1105,6 +1333,14 @@ function App() {
     setShowEmoji(false)
     setShowMediaMenu(false)
     setIsDraggingFiles(false)
+    setPartnerTyping(false)
+    setReplyTarget(null)
+    setEditingMessageId(null)
+    setReactionPickerId(null)
+    setShowSearch(false)
+    setSearchQuery('')
+    setShowGallery(false)
+    setIsLocked(false)
     incomingFilesRef.current.clear()
     cancelledTransfersRef.current.clear()
     Object.values(mediaUrlsRef.current).forEach(url => URL.revokeObjectURL(url))
@@ -1141,9 +1377,43 @@ function App() {
       setDeliveryError('Signaling server is disconnected.')
       return
     }
+    if (editingMessageId) {
+      try {
+        const payload = await encryptText(text, key)
+        const editedAt = Date.now()
+        setMessages(current => current.map(item => {
+          if (item.id !== editingMessageId || item.sender !== user.username) return item
+          const updated: Message = { ...item, text, cipher: payload.cipher, iv: payload.iv, editedAt }
+          if (localKeyRef.current) {
+            encryptText(text, localKeyRef.current)
+              .then(lp => saveMessage({ ...updated, text: 'Encrypted message', localCipher: lp.cipher, localIv: lp.iv }))
+              .catch(() => saveMessage({ ...updated, text: 'Encrypted message' }))
+          } else {
+            saveMessage({ ...updated, text: 'Encrypted message' }).catch(() => undefined)
+          }
+          return updated
+        }))
+        signalingRef.current.send(JSON.stringify({
+          type: 'message_edit',
+          id: editingMessageId,
+          to: partnerOfUser(user.username),
+          payload,
+          encScheme: useVault ? 'vault' : 'ecdh',
+          editedAt,
+        }))
+        setEditingMessageId(null)
+        setDraft('')
+      } catch {
+        setDeliveryError('Could not edit message.')
+      }
+      return
+    }
     try {
       const payload = await encryptText(text, key)
       const sentAt = Date.now()
+      const ttl = disappearingMsRef.current
+      const expiresAt = ttl > 0 ? sentAt + ttl : undefined
+      const currentReply = replyTarget ?? undefined
       const message: Message = {
         id: crypto.randomUUID(),
         sender: user.username,
@@ -1156,6 +1426,8 @@ function App() {
         iv: payload.iv,
         status: 'sending',
         driveStored: useVault,
+        ...(currentReply ? { replyTo: currentReply } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
       }
       setMessages(current => [...current, { ...message, text }])
       if (localKeyRef.current) {
@@ -1176,11 +1448,182 @@ function App() {
         encScheme: useVault ? 'vault' : 'ecdh',
         time: message.time,
         sentAt,
+        ...(currentReply ? { replyTo: currentReply } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
       }))
+      signalingRef.current.send(JSON.stringify({ type: 'typing', to: partnerOfUser(user.username), active: false }))
+      setReplyTarget(null)
       setDraft('')
     } catch {
       setDeliveryError('Message encryption or delivery failed.')
     }
+  }
+
+  const handleDraftChange = (value: string) => {
+    setDraft(value)
+    if (!user || signalingRef.current?.readyState !== WebSocket.OPEN) return
+    const now = Date.now()
+    if (value.trim() && now - lastTypingSentRef.current > 1800) {
+      lastTypingSentRef.current = now
+      signalingRef.current.send(JSON.stringify({ type: 'typing', to: partnerOfUser(user.username), active: true }))
+    } else if (!value.trim()) {
+      signalingRef.current.send(JSON.stringify({ type: 'typing', to: partnerOfUser(user.username), active: false }))
+    }
+  }
+
+  const toggleReaction = (messageId: string, emoji: string) => {
+    if (!user) return
+    const existing = messages.find(m => m.id === messageId)
+    if (!existing) return
+    const currentList = existing.reactions?.[emoji] ?? []
+    const action: 'add' | 'remove' = currentList.includes(user.username) ? 'remove' : 'add'
+    setMessages(current => current.map(item => {
+      if (item.id !== messageId) return item
+      const nextReactions: ReactionMap = { ...(item.reactions ?? {}) }
+      const usersSet = new Set(nextReactions[emoji] ?? [])
+      if (action === 'remove') usersSet.delete(user.username)
+      else usersSet.add(user.username)
+      if (usersSet.size === 0) delete nextReactions[emoji]
+      else nextReactions[emoji] = Array.from(usersSet)
+      const updated = { ...item, reactions: nextReactions }
+      saveMessage({ ...updated, text: updated.fileMeta ? updated.text : (updated.localCipher ? 'Encrypted message' : updated.text) }).catch(() => undefined)
+      return updated
+    }))
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'message_reaction', to: partnerOfUser(user.username), id: messageId, emoji, action }))
+    }
+    setReactionPickerId(null)
+  }
+
+  const startEditMessage = (message: Message) => {
+    if (message.fileMeta || message.deleted || message.sender !== user?.username) return
+    setReplyTarget(null)
+    setEditingMessageId(message.id)
+    setDraft(message.text)
+    setReactionPickerId(null)
+  }
+
+  const deleteOwnMessage = (message: Message) => {
+    if (!user || message.sender !== user.username || message.deleted) return
+    setMessages(current => current.map(item => {
+      if (item.id !== message.id) return item
+      const updated: Message = { ...item, deleted: true, text: '', fileMeta: undefined, cipher: undefined, iv: undefined, localCipher: undefined, localIv: undefined }
+      saveMessage(updated).catch(() => undefined)
+      return updated
+    }))
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'message_delete', to: partnerOfUser(user.username), id: message.id }))
+    }
+    if (editingMessageId === message.id) {
+      setEditingMessageId(null)
+      setDraft('')
+    }
+  }
+
+  const updatePreference = async (patch: Partial<UserPreferences>) => {
+    const next = { ...preferences, ...patch }
+    setPreferences(next)
+    if (sessionTokenRef.current && apiBaseRef.current) {
+      fetch(`${apiBaseRef.current}/api/profile`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferences: patch }),
+      }).catch(() => undefined)
+    }
+  }
+
+  const updateDisappearingMode = async (ms: number) => {
+    setDisappearingMs(ms)
+    if (!sessionTokenRef.current || !apiBaseRef.current) return
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/profile`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disappearingMs: ms }),
+      })
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}))
+        setProfileError(d.error || 'Could not update disappearing messages.')
+      } else {
+        setProfileSuccess(ms > 0 ? `New messages disappear after ${formatDisappearingLabel(ms)}.` : 'Disappearing messages turned off.')
+      }
+    } catch {
+      setProfileError('Network error while updating disappearing messages.')
+    }
+  }
+
+  const handleSavePin = async () => {
+    const trimmed = pinDraft.trim()
+    if (!/^\d{4,6}$/.test(trimmed)) {
+      setProfileError('PIN must be 4 to 6 digits.')
+      return
+    }
+    const pinHash = await hashPin(trimmed)
+    const next: LockSettings = { ...lockSettings, enabled: true, pinHash }
+    setLockSettings(next)
+    saveLockSettings(next)
+    setPinDraft('')
+    setProfileSuccess('App lock PIN saved on this device.')
+  }
+
+  const handleClearPin = () => {
+    const next: LockSettings = { enabled: false, idleMinutes: 0, pinHash: '' }
+    setLockSettings(next)
+    saveLockSettings(next)
+    setIsLocked(false)
+    setProfileSuccess('App lock PIN cleared.')
+  }
+
+  const handleUnlock = async (enteredPin: string) => {
+    if (!lockSettings.pinHash) {
+      setIsLocked(false)
+      setLockError('')
+      return
+    }
+    const enteredHash = await hashPin(enteredPin.trim())
+    if (enteredHash === lockSettings.pinHash) {
+      setIsLocked(false)
+      setLockError('')
+    } else {
+      setLockError('Incorrect PIN.')
+    }
+  }
+
+  const jumpToMessage = (id: string) => {
+    const el = document.getElementById(`msg-${id}`)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      el.classList.add('message-highlight')
+      window.setTimeout(() => el.classList.remove('message-highlight'), 1400)
+    }
+  }
+
+  const handlePipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const preview = localPreviewRef.current
+    const stage = callStageRef.current
+    if (!preview || !stage) return
+    const pRect = preview.getBoundingClientRect()
+    const sRect = stage.getBoundingClientRect()
+    const origX = pipPos ? pipPos.x : pRect.left - sRect.left
+    const origY = pipPos ? pipPos.y : pRect.top - sRect.top
+    pipDragRef.current = { startX: e.clientX, startY: e.clientY, origX, origY }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
+  const handlePipPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pipDragRef.current
+    const preview = localPreviewRef.current
+    const stage = callStageRef.current
+    if (!drag || !preview || !stage) return
+    const maxX = Math.max(8, stage.clientWidth - preview.offsetWidth - 8)
+    const maxY = Math.max(8, stage.clientHeight - preview.offsetHeight - 8)
+    const nextX = Math.min(maxX, Math.max(8, drag.origX + (e.clientX - drag.startX)))
+    const nextY = Math.min(maxY, Math.max(8, drag.origY + (e.clientY - drag.startY)))
+    setPipPos({ x: nextX, y: nextY })
+  }
+
+  const handlePipPointerUp = () => {
+    pipDragRef.current = null
   }
 
   const cancelTransfer = (id: string) => {
@@ -1870,7 +2313,42 @@ function App() {
     }
   }
 
-  const orderedMessages = [...messages].sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0) || a.id.localeCompare(b.id))
+  const orderedMessages = [...messages]
+    .filter(m => !isExpiredMessage(m.expiresAt))
+    .sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0) || a.id.localeCompare(b.id))
+
+  const visibleMessages = showSearch && searchQuery.trim()
+    ? orderedMessages.filter(m => !m.deleted && (
+      m.text.toLowerCase().includes(searchQuery.trim().toLowerCase()) ||
+      (m.fileMeta?.name ?? '').toLowerCase().includes(searchQuery.trim().toLowerCase())
+    ))
+    : orderedMessages
+
+  const galleryItems = orderedMessages.filter(m => m.fileMeta && !m.deleted).map(m => ({
+    id: m.id,
+    sender: m.sender,
+    time: m.time,
+    sentAt: m.sentAt,
+    fileMeta: m.fileMeta!,
+    driveStored: m.driveStored,
+  }))
+
+  useEffect(() => {
+    if (!user || isLocked || !shouldFollowMessages || document.visibilityState !== 'visible') return
+    if (signalingRef.current?.readyState !== WebSocket.OPEN) return
+    const unreadIds = messages
+      .filter(m => m.sender !== user.username && !m.readAt && !m.deleted)
+      .map(m => m.id)
+    if (!unreadIds.length) return
+    const readAt = Date.now()
+    setMessages(current => current.map(m => unreadIds.includes(m.id) ? { ...m, readAt } : m))
+    signalingRef.current.send(JSON.stringify({
+      type: 'read_receipt',
+      to: partnerOfUser(user.username),
+      messageIds: unreadIds,
+      readAt,
+    }))
+  }, [messages, user, isLocked, shouldFollowMessages])
 
   const handleMessageScroll = () => {
     const element = messagesRef.current
@@ -2031,6 +2509,8 @@ function App() {
           </div>
         )}
         <div className="sidebar-footer">
+          <button onClick={() => setShowGallery(true)} title="Media gallery" aria-label="Media gallery"><Images size={16} /></button>
+          <button onClick={() => { setLockError(''); setIsLocked(true) }} title="Lock chat" aria-label="Lock chat"><Lock size={16} /></button>
           <button onClick={openProfileSettings} title="Account settings" aria-label="Account settings"><UserCog size={16} /></button>
           <button onClick={exportHistory} title="Export chat" aria-label="Export chat"><Upload size={16} /></button>
           <label title="Import chat" aria-label="Import chat"><History size={16} /><input type="file" accept="application/json" onChange={importHistory} /></label>
@@ -2054,12 +2534,45 @@ function App() {
           </div>
         )}
         <header className="chat-header">
-          <div><div className="avatar small-avatar">{partnerInitial}</div><div><strong>{partnerDisplayName}</strong><p><span className="online-dot" /> Secure connection</p></div></div>
-          <div className="header-actions"><button aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={18} /></button><button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={18} /></button><button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={18} /></button><button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={18} /></button></div>
+          <div>
+            <div className="avatar small-avatar">{partnerInitial}</div>
+            <div>
+              <strong>{partnerDisplayName}</strong>
+              <p>
+                <span className="online-dot" />
+                {partnerTyping ? 'typing…' : disappearingMs > 0 ? `Secure · Disappears ${formatDisappearingLabel(disappearingMs)}` : 'Secure connection'}
+              </p>
+            </div>
+          </div>
+          <div className="header-actions">
+            <button aria-label="Search messages" title="Search messages" className={showSearch ? 'active' : ''} onClick={() => { setShowSearch(v => !v); setSearchQuery('') }}><Search size={17} /></button>
+            <button aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
+            <button aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
+            <button aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
+            <button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={17} /></button>
+            <button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={17} /></button>
+            <button aria-label="Log out" title="Log out" onClick={handleLogout}><LogOut size={17} /></button>
+          </div>
         </header>
 
+        {showSearch && !callActive && (
+          <div className="search-bar">
+            <Search size={15} />
+            <input
+              autoFocus
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Escape') { setShowSearch(false); setSearchQuery('') } }}
+              placeholder="Search messages or file names…"
+              aria-label="Search messages"
+            />
+            {searchQuery && <span className="search-count">{visibleMessages.length}</span>}
+            <button aria-label="Close search" onClick={() => { setShowSearch(false); setSearchQuery('') }}><X size={15} /></button>
+          </div>
+        )}
+
         {callActive && (
-          <section className="call-stage">
+          <section className="call-stage" ref={callStageRef} onDoubleClick={toggleFullscreen}>
             <video ref={remoteVideo} className="remote-video" autoPlay playsInline onLoadedMetadata={() => setRemoteVideoReady(true)} />
             {!remoteVideoReady && remoteStream && <div className="video-loading">Waiting for remote video…</div>}
             {(!remoteStream || callMode === 'audio') && (
@@ -2078,15 +2591,40 @@ function App() {
               <div className="recording-badge"><span /> REC {Math.floor(recordingDuration / 60).toString().padStart(2, '0')}:{(recordingDuration % 60).toString().padStart(2, '0')}</div>
             )}
 
-            <div className="local-preview">
+            <div
+              ref={localPreviewRef}
+              className="local-preview draggable-pip"
+              style={pipPos ? { left: pipPos.x, top: pipPos.y, right: 'auto', bottom: 'auto' } : undefined}
+              onPointerDown={handlePipPointerDown}
+              onPointerMove={handlePipPointerMove}
+              onPointerUp={handlePipPointerUp}
+              onPointerCancel={handlePipPointerUp}
+              title="Drag to move preview"
+            >
               {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className="placeholder-avatar small-placeholder">{myInitial}</div><span>Camera off</span></div>}
               <div className="local-name">{myDisplayName}</div>
             </div>
+
+            {callChatOpen && (
+              <CallChatDrawer
+                messages={orderedMessages.map(m => ({ id: m.id, sender: m.sender, text: m.text, time: m.time, isMedia: Boolean(m.fileMeta), deleted: m.deleted }))}
+                myId={user.username}
+                partnerName={partnerDisplayName}
+                draft={draft}
+                onDraftChange={handleDraftChange}
+                onSend={sendMessage}
+                onClose={() => setCallChatOpen(false)}
+              />
+            )}
 
             <div className="call-controls">
               <button aria-label={micEnabled ? 'Mute microphone' : 'Unmute microphone'} title={micEnabled ? 'Mute microphone' : 'Unmute microphone'} className={micEnabled ? '' : 'off'} onClick={toggleMic}>{micEnabled ? <Mic size={19} /> : <MicOff size={19} />}</button>
               {callMode === 'video' && <button aria-label={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} title={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} className={cameraEnabled ? '' : 'off'} onClick={toggleCamera}>{cameraEnabled ? <Video size={19} /> : <VideoOff size={19} />}</button>}
               {callMode === 'video' && <button aria-label={screenSharing ? 'Stop screen sharing' : 'Share screen'} title={screenSharing ? 'Stop screen sharing' : 'Share screen'} className={screenSharing ? 'active' : ''} onClick={toggleScreenShare}><ScreenShare size={19} /></button>}
+              <button aria-label="Toggle in-call chat" title="In-call chat" className={`pip-chat-btn${callChatOpen ? ' active' : ''}`} onClick={() => setCallChatOpen(v => !v)}>
+                <MessageSquare size={18} />
+                {callUnreadCount > 0 && !callChatOpen && <span className="unread-dot">{callUnreadCount}</span>}
+              </button>
               <button aria-label="Enter full screen" title="Full screen" onClick={toggleFullscreen}><Maximize2 size={18} /></button>
               <button aria-label="End call" title="End call" className="end-call" onClick={() => endCall()}><PhoneOff size={19} /></button>
               {callMode === 'video' && cameraDevices.length > 1 && <button aria-label="Switch camera" title="Switch camera" onClick={() => { const next = cameraDevices.find(device => device.deviceId !== selectedCamera) ?? cameraDevices[0]; if (next) switchCamera(next.deviceId) }}><SwitchCamera size={18} /></button>}
@@ -2101,6 +2639,7 @@ function App() {
             <div className="incoming-avatar">{partnerInitial}</div>
             <div className="incoming-copy"><strong>{partnerDisplayName}</strong><p>Incoming {callMode} call</p></div>
             <div className="incoming-actions">
+              <button className="mute-ring" aria-label={ringtoneMuted ? 'Unmute ringtone' : 'Mute ringtone'} title={ringtoneMuted ? 'Unmute ringtone' : 'Mute ringtone'} onClick={() => setRingtoneMuted(v => !v)}>{ringtoneMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
               <button className="decline-call" aria-label="Reject call" title="Reject call" onClick={() => { if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_reject', to: partner })); pendingOfferRef.current = null; pendingIceRef.current = []; setIncomingCall(false); setCallStatus('Call ended') }}><PhoneOff size={18} /></button>
               <button className="accept-call" aria-label="Accept call" title="Accept call" onClick={() => { setIncomingCall(false); setCallStatus('Connecting…'); if (signalingRef.current?.readyState === WebSocket.OPEN) signalingRef.current.send(JSON.stringify({ type: 'call_accept', to: partner })); startCall(pendingOfferRef.current?.mode ?? callMode) }}><Phone size={18} /></button>
             </div>
@@ -2108,71 +2647,140 @@ function App() {
         )}
 
         <div className="messages" ref={messagesRef} onScroll={handleMessageScroll}>
-          <div className="encryption-divider"><LockKeyhole size={12} /> {driveEnabled ? 'End-to-end encrypted · Synced with Google Drive' : 'Messages are encrypted on this device'}</div>
+          <div className="encryption-divider">
+            <LockKeyhole size={12} /> {driveEnabled ? 'End-to-end encrypted · Synced with Google Drive' : 'Messages are encrypted on this device'}
+            {disappearingMs > 0 && <span className="ttl-chip"><Clock size={11} /> {formatDisappearingLabel(disappearingMs)}</span>}
+          </div>
           {deliveryError && <div className="auth-error message-error">{deliveryError}</div>}
-          {orderedMessages.map(message => {
+          {visibleMessages.map(message => {
             const mediaUrl = mediaUrls[message.id]
             const fileMeta = message.fileMeta
             const previewKind = fileMeta ? inferPreviewKind(fileMeta.mimeType, fileMeta.name) : 'file'
             const isTransferring = Boolean(message.transferDirection)
+            const isMine = message.sender === user.username
+            const reactionEntries = Object.entries(message.reactions ?? {}).filter(([, list]) => list.length > 0)
             return (
-              <div key={message.id} className={`message-row ${message.sender === user.username ? 'sent' : 'received'}`}>
-                {message.sender !== user.username && <div className="message-avatar">{((profiles[message.sender] || message.sender)[0] || '?').toUpperCase()}</div>}
+              <div key={message.id} id={`msg-${message.id}`} className={`message-row ${isMine ? 'sent' : 'received'}`}>
+                {!isMine && <div className="message-avatar">{((profiles[message.sender] || message.sender)[0] || '?').toUpperCase()}</div>}
                 <div className="message-content">
-                  <div className="bubble">
-                    {fileMeta ? (
-                      <div className="media-bubble">
-                        {mediaUrl && !isTransferring && previewKind === 'image' && (
-                          <a href={mediaUrl} download={fileMeta.name} title={`Download ${fileMeta.name}`}>
-                            <img className="media-image" src={mediaUrl} alt={fileMeta.name} />
-                          </a>
-                        )}
-                        {mediaUrl && !isTransferring && previewKind === 'video' && (
-                          <video className="media-video" src={mediaUrl} controls playsInline />
-                        )}
-                        {mediaUrl && !isTransferring && previewKind === 'audio' && (
-                          <audio className="media-audio" src={mediaUrl} controls />
-                        )}
-                        <div className="file-card">
-                          <div className="file-card-icon">
-                            {fileMeta.isFolder ? <FolderArchive size={19} /> : <FileIcon size={19} />}
-                          </div>
-                          <div className="file-card-info">
-                            <strong title={fileMeta.name}>{fileMeta.name}</strong>
-                            <span>
-                              {formatBytes(fileMeta.size)}
-                              {fileMeta.isFolder && fileMeta.fileCount ? ` · ${fileMeta.fileCount} file${fileMeta.fileCount === 1 ? '' : 's'}` : ''}
-                              {isTransferring ? ` · ${message.transferDirection === 'sending' ? 'Sending' : 'Receiving'} ${message.transferProgress ?? 0}%` : ''}
-                            </span>
-                          </div>
-                          {isTransferring ? (
-                            <button className="file-action-button" aria-label="Cancel transfer" title="Cancel" onClick={() => cancelTransfer(message.id)}><X size={16} /></button>
-                          ) : mediaUrl ? (
-                            <a className="file-action-button" href={mediaUrl} download={fileMeta.name} aria-label={`Download ${fileMeta.name}`} title="Download"><Download size={16} /></a>
-                          ) : (driveEnabled || message.driveStored) ? (
-                            <button className="file-action-button" aria-label={`Load ${fileMeta.name} from Drive`} title="Load from Google Drive" onClick={() => loadDriveMedia(message)}><Download size={16} /></button>
-                          ) : null}
-                        </div>
-                        {isTransferring && (
-                          <div className="transfer-progress">
-                            <div className="transfer-progress-bar" style={{ width: `${message.transferProgress ?? 0}%` }} />
-                          </div>
-                        )}
+                  <div className="bubble-wrap">
+                    {!message.deleted && (
+                      <div className="message-actions">
+                        <button type="button" title="React" aria-label="Add reaction" onClick={() => setReactionPickerId(v => v === message.id ? null : message.id)}><SmilePlus size={13} /></button>
+                        <button type="button" title="Reply" aria-label="Reply to message" onClick={() => { setEditingMessageId(null); setReplyTarget({ id: message.id, sender: message.sender, preview: fileMeta ? fileMeta.name : message.text.slice(0, 80), isMedia: Boolean(fileMeta) }) }}><CornerUpLeft size={13} /></button>
+                        {isMine && !fileMeta && <button type="button" title="Edit" aria-label="Edit message" onClick={() => startEditMessage(message)}><Pencil size={13} /></button>}
+                        {isMine && <button type="button" title="Delete" aria-label="Delete message" onClick={() => deleteOwnMessage(message)}><Trash2 size={13} /></button>}
                       </div>
-                    ) : (
-                      message.text
+                    )}
+                    {reactionPickerId === message.id && (
+                      <div className="reaction-popover">
+                        {QUICK_REACTIONS.map(em => (
+                          <button key={em} type="button" onClick={() => toggleReaction(message.id, em)}>{em}</button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="bubble">
+                      {message.deleted ? (
+                        <em className="deleted-text">Message deleted</em>
+                      ) : (
+                        <>
+                          {message.replyTo && (
+                            <button type="button" className="reply-quote" onClick={() => jumpToMessage(message.replyTo!.id)}>
+                              <strong>{profiles[message.replyTo.sender] || message.replyTo.sender}</strong>
+                              <span>{message.replyTo.isMedia ? `📎 ${message.replyTo.preview}` : message.replyTo.preview}</span>
+                            </button>
+                          )}
+                          {fileMeta ? (
+                            <div className="media-bubble">
+                              {mediaUrl && !isTransferring && previewKind === 'image' && (
+                                <a href={mediaUrl} download={fileMeta.name} title={`Download ${fileMeta.name}`}>
+                                  <img className="media-image" src={mediaUrl} alt={fileMeta.name} />
+                                </a>
+                              )}
+                              {mediaUrl && !isTransferring && previewKind === 'video' && (
+                                <video className="media-video" src={mediaUrl} controls playsInline />
+                              )}
+                              {mediaUrl && !isTransferring && previewKind === 'audio' && (
+                                <audio className="media-audio" src={mediaUrl} controls />
+                              )}
+                              <div className="file-card">
+                                <div className="file-card-icon">
+                                  {fileMeta.isFolder ? <FolderArchive size={19} /> : <FileIcon size={19} />}
+                                </div>
+                                <div className="file-card-info">
+                                  <strong title={fileMeta.name}>{fileMeta.name}</strong>
+                                  <span>
+                                    {formatBytes(fileMeta.size)}
+                                    {fileMeta.isFolder && fileMeta.fileCount ? ` · ${fileMeta.fileCount} file${fileMeta.fileCount === 1 ? '' : 's'}` : ''}
+                                    {isTransferring ? ` · ${message.transferDirection === 'sending' ? 'Sending' : 'Receiving'} ${message.transferProgress ?? 0}%` : ''}
+                                  </span>
+                                </div>
+                                {isTransferring ? (
+                                  <button className="file-action-button" aria-label="Cancel transfer" title="Cancel" onClick={() => cancelTransfer(message.id)}><X size={16} /></button>
+                                ) : mediaUrl ? (
+                                  <a className="file-action-button" href={mediaUrl} download={fileMeta.name} aria-label={`Download ${fileMeta.name}`} title="Download"><Download size={16} /></a>
+                                ) : (driveEnabled || message.driveStored) ? (
+                                  <button className="file-action-button" aria-label={`Load ${fileMeta.name} from Drive`} title="Load from Google Drive" onClick={() => loadDriveMedia(message)}><Download size={16} /></button>
+                                ) : null}
+                              </div>
+                              {isTransferring && (
+                                <div className="transfer-progress">
+                                  <div className="transfer-progress-bar" style={{ width: `${message.transferProgress ?? 0}%` }} />
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            message.text
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {reactionEntries.length > 0 && !message.deleted && (
+                    <div className="reaction-chips">
+                      {reactionEntries.map(([em, list]) => (
+                        <button
+                          key={em}
+                          type="button"
+                          className={`reaction-chip${list.includes(user.username) ? ' mine' : ''}`}
+                          onClick={() => toggleReaction(message.id, em)}
+                        >
+                          {em} {list.length > 1 ? list.length : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="message-meta">
+                    {message.editedAt && !message.deleted && <span className="edited-tag">edited</span>}
+                    {message.expiresAt && !message.deleted && <Clock size={10} />}
+                    {message.time}
+                    {isMine && !message.deleted && (
+                      <>
+                        <CheckCheck size={13} className={message.status === 'read' || message.readAt ? 'receipt-read' : ''} />
+                        <span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : (message.status === 'read' || message.readAt) ? 'Read' : 'Delivered'}</span>
+                      </>
                     )}
                   </div>
-                  <div className="message-meta">{message.time}{message.sender === user.username && <><CheckCheck size={13} /><span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : 'Delivered'}</span></>}</div>
                 </div>
               </div>
             )
           })}
+          {partnerTyping && <div className="typing-indicator"><span>{partnerDisplayName} is typing…</span></div>}
           <div ref={endRef} />
         </div>
 
+        {(replyTarget || editingMessageId) && !callActive && (
+          <div className="composer-banner">
+            <div>
+              <strong>{editingMessageId ? 'Editing message' : `Replying to ${profiles[replyTarget!.sender] || replyTarget!.sender}`}</strong>
+              {!editingMessageId && <span>{replyTarget!.isMedia ? `📎 ${replyTarget!.preview}` : replyTarget!.preview}</span>}
+            </div>
+            <button type="button" aria-label="Cancel" onClick={() => { setReplyTarget(null); setEditingMessageId(null); if (editingMessageId) setDraft('') }}><X size={15} /></button>
+          </div>
+        )}
+
         <footer className="composer">
-          {showEmoji && <div className="emoji-picker">{['😀','😂','🥰','😍','😎','🤍','🔥','✨','👍','🎉','🚀','🔒'].map(emoji => <button key={emoji} onClick={() => { setDraft(value => value + emoji); setShowEmoji(false) }}>{emoji}</button>)}</div>}
+          {showEmoji && <div className="emoji-picker">{['😀','😂','🥰','😍','😎','🤍','🔥','✨','👍','🎉','🚀','🔒'].map(emoji => <button key={emoji} onClick={() => { handleDraftChange(draft + emoji); setShowEmoji(false) }}>{emoji}</button>)}</div>}
           {showMediaMenu && (
             <div className="media-menu" role="menu" aria-label="Send media options">
               <button type="button" role="menuitem" onClick={() => fileInputRef.current?.click()}>
@@ -2189,7 +2797,7 @@ function App() {
           <input ref={folderInputRef} className="hidden-file-input" type="file" multiple {...({ webkitdirectory: '', directory: '' } as any)} onChange={handleFolderInputChange} />
           <button aria-label="Choose emoji" title="Choose emoji" className="emoji-button" onClick={() => { setShowMediaMenu(false); setShowEmoji(value => !value) }}>☺</button>
           <button aria-label="Send media, file, or folder" title="Send media, file, or folder" className={`attach-button${showMediaMenu ? ' active' : ''}`} onClick={() => { setShowEmoji(false); setShowMediaMenu(value => !value) }}><Paperclip size={18} /></button>
-          <textarea value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage() } }} placeholder="Write a secure message…" rows={1} />
+          <textarea value={draft} onChange={e => handleDraftChange(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage() } }} placeholder={editingMessageId ? 'Edit your message…' : 'Write a secure message…'} rows={1} />
           <button aria-label="Send message" title="Send message" className="send-button" onClick={sendMessage} disabled={!draft.trim()}><ArrowUp size={18} /></button>
         </footer>
       </section>
@@ -2270,9 +2878,123 @@ function App() {
                   {profileBusy ? 'Updating…' : 'Update password'}
                 </button>
               </form>
+
+              <div className="profile-divider" />
+
+              <div className="profile-form">
+                <div className="setting-group">
+                  <label>Accent color</label>
+                  <div className="swatch-row">
+                    {ACCENT_PRESETS.map(preset => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`accent-swatch${preferences.accent === preset.id ? ' active' : ''}`}
+                        style={{ background: preset.color }}
+                        title={preset.label}
+                        aria-label={`Accent ${preset.label}`}
+                        onClick={() => updatePreference({ accent: preset.id as AccentId })}
+                      />
+                    ))}
+                  </div>
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="pref-wallpaper">Chat wallpaper</label>
+                  <select
+                    id="pref-wallpaper"
+                    value={preferences.wallpaper}
+                    onChange={e => updatePreference({ wallpaper: e.target.value as WallpaperId })}
+                  >
+                    {WALLPAPER_PRESETS.map(wp => (
+                      <option key={wp.id} value={wp.id}>{wp.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="pref-disappearing">Disappearing messages (shared)</label>
+                  <select
+                    id="pref-disappearing"
+                    value={String(disappearingMs)}
+                    onChange={e => updateDisappearingMode(Number(e.target.value))}
+                  >
+                    {DISAPPEARING_OPTIONS.map(opt => (
+                      <option key={opt.ms} value={String(opt.ms)}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="pref-idle-lock">Auto-lock after idle</label>
+                  <select
+                    id="pref-idle-lock"
+                    value={String(lockSettings.idleMinutes)}
+                    onChange={e => {
+                      const idleMinutes = Number(e.target.value) as 0 | 1 | 5 | 15
+                      const next = { ...lockSettings, idleMinutes }
+                      setLockSettings(next)
+                      saveLockSettings(next)
+                    }}
+                  >
+                    <option value="0">Off</option>
+                    <option value="1">1 minute</option>
+                    <option value="5">5 minutes</option>
+                    <option value="15">15 minutes</option>
+                  </select>
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="pref-pin">App lock PIN (this device, 4–6 digits)</label>
+                  <div className="pin-row">
+                    <input
+                      id="pref-pin"
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={pinDraft}
+                      onChange={e => setPinDraft(e.target.value.replace(/\D/g, ''))}
+                      placeholder={lockSettings.pinHash ? 'PIN set — enter new to replace' : 'Optional PIN'}
+                    />
+                    <button type="button" className="secondary-button" onClick={handleSavePin}>Set PIN</button>
+                    {lockSettings.pinHash && <button type="button" className="secondary-button" onClick={handleClearPin}>Clear</button>}
+                  </div>
+                </div>
+                <div className="setting-group">
+                  <label>Notifications</label>
+                  <button
+                    type="button"
+                    className="secondary-button notif-button"
+                    onClick={async () => {
+                      const perm = await requestNotificationPermission()
+                      setNotifState(perm)
+                    }}
+                  >
+                    {notifState === 'granted' ? <><Bell size={15} /> Browser alerts enabled</> : notifState === 'denied' ? <><BellOff size={15} /> Blocked in browser settings</> : notifState === 'unsupported' ? 'Not supported in this browser' : <><Bell size={15} /> Enable browser alerts</>}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
+      )}
+
+      {showGallery && (
+        <MediaGalleryDrawer
+          items={galleryItems}
+          mediaUrls={mediaUrls}
+          driveEnabled={driveEnabled}
+          senderName={id => profiles[id] || id}
+          onLoadDrive={id => {
+            const target = messages.find(m => m.id === id)
+            if (target) loadDriveMedia(target)
+          }}
+          onClose={() => setShowGallery(false)}
+        />
+      )}
+
+      {isLocked && (
+        <LockOverlay
+          hasPin={Boolean(lockSettings.pinHash)}
+          error={lockError}
+          onUnlock={handleUnlock}
+        />
       )}
 
       {showDeviceSettings && (

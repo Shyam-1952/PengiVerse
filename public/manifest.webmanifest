@@ -1,0 +1,19 @@
+{
+  "name": "PengiVerse",
+  "short_name": "PengiVerse",
+  "description": "Just You. Just Me. Just Us. Private encrypted messaging, media, and calls.",
+  "start_url": "/PengiVerse/",
+  "scope": "/PengiVerse/",
+  "display": "standalone",
+  "background_color": "#090a0d",
+  "theme_color": "#7c72f2",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/PengiVerse/pengiverse.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

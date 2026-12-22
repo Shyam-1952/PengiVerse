@@ -325,7 +325,9 @@ export class DriveStorage {
     const text = await res.text()
     try {
       const parsed = JSON.parse(text)
-      return Array.isArray(parsed) ? parsed : []
+      if (!Array.isArray(parsed)) return []
+      const now = Date.now()
+      return parsed.filter(item => item && !(typeof item.expiresAt === 'number' && item.expiresAt > 0 && item.expiresAt <= now))
     } catch {
       return []
     }
@@ -337,6 +339,49 @@ export class DriveStorage {
       const existing = await this.loadMessages()
       if (existing.some(item => item?.id === record.id)) return true
       const next = [...existing, record].slice(-MAX_MESSAGES_STORED)
+      const fileId = await this.ensureMessagesFile()
+      await this.updateFileContent(fileId, Buffer.from(JSON.stringify(next), 'utf8'), 'application/json')
+      return true
+    })
+    this.writeQueue = job.catch(() => undefined)
+    return job
+  }
+
+  mutateMessage(id, updater) {
+    if (!this.isEnabled() || !id) return Promise.resolve(false)
+    const job = this.writeQueue.then(async () => {
+      const existing = await this.loadMessages()
+      let changed = false
+      const next = existing.map(item => {
+        if (!item || item.id !== id) return item
+        const updated = updater({ ...item })
+        if (updated) {
+          changed = true
+          return updated
+        }
+        return item
+      })
+      if (!changed) return false
+      const fileId = await this.ensureMessagesFile()
+      await this.updateFileContent(fileId, Buffer.from(JSON.stringify(next), 'utf8'), 'application/json')
+      return true
+    })
+    this.writeQueue = job.catch(() => undefined)
+    return job
+  }
+
+  markMessagesRead(ids, reader, readAt = Date.now()) {
+    if (!this.isEnabled() || !Array.isArray(ids) || !ids.length) return Promise.resolve(false)
+    const idSet = new Set(ids)
+    const job = this.writeQueue.then(async () => {
+      const existing = await this.loadMessages()
+      let changed = false
+      const next = existing.map(item => {
+        if (!item || !idSet.has(item.id) || item.to !== reader || item.readAt) return item
+        changed = true
+        return { ...item, readAt }
+      })
+      if (!changed) return false
       const fileId = await this.ensureMessagesFile()
       await this.updateFileContent(fileId, Buffer.from(JSON.stringify(next), 'utf8'), 'application/json')
       return true

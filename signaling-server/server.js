@@ -61,12 +61,25 @@ const constantTimeStringEqual = (a, b) => {
   return crypto.timingSafeEqual(hashA, hashB)
 }
 
+const ALLOWED_ACCENTS = new Set(['indigo', 'rose', 'emerald', 'ocean', 'amber', 'slate'])
+const ALLOWED_WALLPAPERS = new Set(['clean', 'aurora', 'dusk', 'grid'])
+const ALLOWED_DISAPPEARING_MS = new Set([0, 24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000])
+
 const defaultProfile = id => ({
   displayName: id,
   passwordHash: null,
   passwordChangedAt: 0,
   updatedAt: 0,
+  preferences: { accent: 'indigo', wallpaper: 'aurora' },
 })
+
+const sanitizePreferences = raw => {
+  if (!raw || typeof raw !== 'object') return null
+  const out = {}
+  if (typeof raw.accent === 'string' && ALLOWED_ACCENTS.has(raw.accent)) out.accent = raw.accent
+  if (typeof raw.wallpaper === 'string' && ALLOWED_WALLPAPERS.has(raw.wallpaper)) out.wallpaper = raw.wallpaper
+  return Object.keys(out).length ? out : null
+}
 
 const sanitizeDisplayName = raw => {
   if (typeof raw !== 'string') return ''
@@ -76,6 +89,7 @@ const sanitizeDisplayName = raw => {
 const profiles = {
   Admin: defaultProfile('Admin'),
   Penguin: defaultProfile('Penguin'),
+  _settings: { disappearingMs: 0 },
 }
 
 const applyStoredProfiles = raw => {
@@ -94,6 +108,14 @@ const applyStoredProfiles = raw => {
     if (typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)) {
       profiles[id].updatedAt = entry.updatedAt
     }
+    const prefs = sanitizePreferences(entry.preferences)
+    if (prefs) {
+      profiles[id].preferences = { ...profiles[id].preferences, ...prefs }
+    }
+  }
+  if (raw._settings && typeof raw._settings === 'object') {
+    const ms = Number(raw._settings.disappearingMs)
+    if (ALLOWED_DISAPPEARING_MS.has(ms)) profiles._settings.disappearingMs = ms
   }
 }
 
@@ -135,9 +157,28 @@ const profilesReady = (async () => {
 })()
 
 const publicProfiles = () => ({
-  Admin: { id: 'Admin', displayName: profiles.Admin.displayName || 'Admin', role: accounts.Admin.role },
-  Penguin: { id: 'Penguin', displayName: profiles.Penguin.displayName || 'Penguin', role: accounts.Penguin.role },
+  Admin: {
+    id: 'Admin',
+    displayName: profiles.Admin.displayName || 'Admin',
+    role: accounts.Admin.role,
+    preferences: profiles.Admin.preferences,
+  },
+  Penguin: {
+    id: 'Penguin',
+    displayName: profiles.Penguin.displayName || 'Penguin',
+    role: accounts.Penguin.role,
+    preferences: profiles.Penguin.preferences,
+  },
 })
+
+const publicSettings = () => ({
+  disappearingMs: profiles._settings?.disappearingMs || 0,
+})
+
+const broadcastSettings = () => {
+  const payload = { type: 'settings_updated', settings: publicSettings() }
+  for (const sock of users.values()) send(sock, payload)
+}
 
 const resolveAccountId = raw => {
   if (typeof raw !== 'string') return null
@@ -267,6 +308,8 @@ const server = http.createServer(async (req, res) => {
         user: session.user,
         role: session.role,
         displayName: profiles[session.user].displayName,
+        preferences: profiles[session.user].preferences,
+        settings: publicSettings(),
         profiles: publicProfiles(),
         persisted: drive.isEnabled() ? 'drive' : 'session',
       })
@@ -287,14 +330,18 @@ const server = http.createServer(async (req, res) => {
       const partnerId = partnerOf(accountId)
       const hasName = Object.prototype.hasOwnProperty.call(body, 'displayName')
       const hasPassword = Object.prototype.hasOwnProperty.call(body, 'newPassword') && body.newPassword !== ''
-      if (!hasName && !hasPassword) {
-        sendJson(res, 400, { error: 'Provide a new display name or password.' })
+      const hasPreferences = Object.prototype.hasOwnProperty.call(body, 'preferences')
+      const hasDisappearing = Object.prototype.hasOwnProperty.call(body, 'disappearingMs')
+      if (!hasName && !hasPassword && !hasPreferences && !hasDisappearing) {
+        sendJson(res, 400, { error: 'Provide a profile, password, or preference update.' })
         return
       }
 
-      const prevProfile = { ...profiles[accountId] }
+      const prevProfile = { ...profiles[accountId], preferences: { ...profiles[accountId].preferences } }
+      const prevSettings = { ...profiles._settings }
       let nextName = prevProfile.displayName
       let passwordChanged = false
+      let settingsChanged = false
 
       if (hasName) {
         nextName = sanitizeDisplayName(body.displayName)
@@ -313,23 +360,55 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      if (hasDisappearing) {
+        const ms = Number(body.disappearingMs)
+        if (!ALLOWED_DISAPPEARING_MS.has(ms)) {
+          sendJson(res, 400, { error: 'Unsupported disappearing messages duration.' })
+          return
+        }
+        profiles._settings = { disappearingMs: ms }
+        settingsChanged = true
+      }
+
+      if (hasPreferences) {
+        const nextPrefs = sanitizePreferences(body.preferences)
+        if (!nextPrefs) {
+          profiles._settings = prevSettings
+          sendJson(res, 400, { error: 'Unsupported preference values.' })
+          return
+        }
+        profiles[accountId] = {
+          ...profiles[accountId],
+          preferences: { ...profiles[accountId].preferences, ...nextPrefs },
+          updatedAt: Date.now(),
+        }
+      }
+
       if (hasPassword) {
         const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
         const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
         if (!currentPassword) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
           sendJson(res, 400, { error: 'Enter your current password to set a new one.' })
           return
         }
         if (!verifyAccountPassword(accountId, currentPassword)) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
           console.warn(`Profile password change rejected: reason=invalid_current_password user=${accountId}`)
           sendJson(res, 403, { error: 'Current password is incorrect.' })
           return
         }
         if (newPassword.length < 6) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
           sendJson(res, 400, { error: 'New password must be at least 6 characters.' })
           return
         }
         if (newPassword.length > 128) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
           sendJson(res, 400, { error: 'New password must be 128 characters or fewer.' })
           return
         }
@@ -357,16 +436,20 @@ const server = http.createServer(async (req, res) => {
         saveLocalProfiles()
       } catch (err) {
         profiles[accountId] = prevProfile
+        profiles._settings = prevSettings
         sendJson(res, 502, { error: err.message || 'Failed to save profile changes to Google Drive.' })
         return
       }
 
       const newToken = passwordChanged ? createSessionToken(accountId, session.role) : undefined
       broadcastProfiles()
+      if (settingsChanged) broadcastSettings()
       sendJson(res, 200, {
         ok: true,
         user: accountId,
         displayName: profiles[accountId].displayName,
+        preferences: profiles[accountId].preferences,
+        settings: publicSettings(),
         profiles: publicProfiles(),
         persisted: drive.isEnabled() ? 'drive' : 'session',
         passwordChanged,
@@ -489,6 +572,8 @@ wss.on('connection', socket => {
         type: 'registered',
         user,
         displayName: profiles[user].displayName,
+        preferences: profiles[user].preferences,
+        settings: publicSettings(),
         profiles: publicProfiles(),
         role: account.role,
         token,
@@ -540,6 +625,8 @@ wss.on('connection', socket => {
         send(socket, { type: 'error', error: 'Encrypted message payload is required' })
         return
       }
+      const ttlMs = profiles._settings?.disappearingMs || 0
+      const expiresAt = message.expiresAt || (ttlMs > 0 ? (message.sentAt || Date.now()) + ttlMs : undefined)
       const record = {
         kind: 'text',
         id: message.id,
@@ -549,6 +636,8 @@ wss.on('connection', socket => {
         encScheme: message.encScheme || 'ecdh',
         time: message.time,
         sentAt: message.sentAt,
+        ...(message.replyTo && typeof message.replyTo === 'object' ? { replyTo: message.replyTo } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
       }
       const destination = users.get(partnerOf(user))
       if (drive.isEnabled()) {
@@ -579,6 +668,8 @@ wss.on('connection', socket => {
         send(socket, { type: 'error', error: 'Encrypted media metadata is required' })
         return
       }
+      const ttlMs = profiles._settings?.disappearingMs || 0
+      const expiresAt = message.expiresAt || (ttlMs > 0 ? (message.sentAt || Date.now()) + ttlMs : undefined)
       const record = {
         kind: 'drive_file',
         id: message.id,
@@ -587,6 +678,8 @@ wss.on('connection', socket => {
         meta: message.meta,
         time: message.time,
         sentAt: message.sentAt,
+        ...(message.replyTo && typeof message.replyTo === 'object' ? { replyTo: message.replyTo } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
       }
       const destination = users.get(partnerOf(user))
       if (drive.isEnabled()) {
@@ -596,6 +689,80 @@ wss.on('connection', socket => {
         send(destination, { type: 'drive_file', ...record })
       }
       send(socket, { type: 'file_ack', id: message.id, stored: drive.isEnabled() })
+      return
+    }
+
+    if (message.type === 'typing') {
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { type: 'typing', from: user, active: Boolean(message.active) })
+      return
+    }
+
+    if (message.type === 'read_receipt') {
+      if (!Array.isArray(message.messageIds) || !message.messageIds.length) return
+      const safeIds = message.messageIds.filter(id => typeof id === 'string' && id.length <= 128).slice(0, 200)
+      if (!safeIds.length) return
+      const readAt = typeof message.readAt === 'number' ? message.readAt : Date.now()
+      if (drive.isEnabled()) {
+        drive.markMessagesRead(safeIds, user, readAt).catch(err => console.error('Drive read receipt save failed:', err.message))
+      }
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { type: 'read_receipt', from: user, messageIds: safeIds, readAt })
+      return
+    }
+
+    if (message.type === 'message_reaction') {
+      if (typeof message.id !== 'string' || !message.id || typeof message.emoji !== 'string' || message.emoji.length > 16) return
+      const action = message.action === 'remove' ? 'remove' : 'add'
+      if (drive.isEnabled()) {
+        drive.mutateMessage(message.id, item => {
+          const reactions = item.reactions && typeof item.reactions === 'object' ? { ...item.reactions } : {}
+          const list = new Set(Array.isArray(reactions[message.emoji]) ? reactions[message.emoji] : [])
+          if (action === 'remove') list.delete(user)
+          else list.add(user)
+          if (list.size === 0) delete reactions[message.emoji]
+          else reactions[message.emoji] = Array.from(list)
+          return { ...item, reactions }
+        }).catch(err => console.error('Drive reaction save failed:', err.message))
+      }
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { type: 'message_reaction', from: user, id: message.id, emoji: message.emoji, action })
+      return
+    }
+
+    if (message.type === 'message_edit') {
+      if (typeof message.id !== 'string' || !message.id || !message.payload?.cipher || !message.payload?.iv) return
+      const editedAt = typeof message.editedAt === 'number' ? message.editedAt : Date.now()
+      if (drive.isEnabled()) {
+        drive.mutateMessage(message.id, item => {
+          if (item.from !== user || item.deleted) return null
+          return { ...item, payload: message.payload, encScheme: message.encScheme || item.encScheme || 'ecdh', editedAt }
+        }).catch(err => console.error('Drive edit save failed:', err.message))
+      }
+      const destination = users.get(partnerOf(user))
+      if (destination) {
+        send(destination, {
+          type: 'message_edit',
+          from: user,
+          id: message.id,
+          payload: message.payload,
+          encScheme: message.encScheme || 'ecdh',
+          editedAt,
+        })
+      }
+      return
+    }
+
+    if (message.type === 'message_delete') {
+      if (typeof message.id !== 'string' || !message.id) return
+      if (drive.isEnabled()) {
+        drive.mutateMessage(message.id, item => {
+          if (item.from !== user) return null
+          return { ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() }
+        }).catch(err => console.error('Drive delete save failed:', err.message))
+      }
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { type: 'message_delete', from: user, id: message.id })
       return
     }
 
