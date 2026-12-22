@@ -1,5 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FlipHorizontal2, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, Scan, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import {
+  captureBestAudioStream,
+  captureBestVideoStream,
+  createVoiceEnhancer,
+  enhanceSdpQuality,
+  loadCallQualityPrefs,
+  optimizeAudioSender,
+  optimizeVideoSender,
+  saveCallQualityPrefs,
+  type AudioModePreset,
+  type CallQualityPrefs,
+  type VideoQualityPreset,
+  type VoiceEnhancerHandle,
+} from './callMedia'
 import {
   ACCENT_PRESETS,
   CURATED_STICKERS,
@@ -400,9 +414,16 @@ function App() {
   const [stickerPack, setStickerPack] = useState<'mine' | 'penguins' | 'hearts' | 'cozy'>('penguins')
   const [stickerSearch, setStickerSearch] = useState('')
   const [showCallStats, setShowCallStats] = useState(false)
-  const [callStats, setCallStats] = useState<CallLiveStats>({ rttMs: null, bitrateKbps: null, packetLossPct: null, resolution: '' })
+  const [callStats, setCallStats] = useState<CallLiveStats>({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '' })
   const [poorNetworkVideoPrompt, setPoorNetworkVideoPrompt] = useState(false)
   const lastBytesRef = useRef<{ bytes: number; ts: number }>({ bytes: 0, ts: 0 })
+  const lastAudioBytesRef = useRef<{ bytes: number; ts: number }>({ bytes: 0, ts: 0 })
+  const [callQualityPrefs, setCallQualityPrefs] = useState<CallQualityPrefs>(loadCallQualityPrefs)
+  const callQualityPrefsRef = useRef<CallQualityPrefs>(callQualityPrefs)
+  callQualityPrefsRef.current = callQualityPrefs
+  const rawAudioStreamRef = useRef<MediaStream | null>(null)
+  const voiceEnhancerRef = useRef<VoiceEnhancerHandle | null>(null)
+  const [liveMicLevel, setLiveMicLevel] = useState(0)
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const swipeStartRef = useRef<{ id: string; x: number; y: number } | null>(null)
   const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null)
@@ -1755,8 +1776,9 @@ function App() {
             if (message.mode === 'video') setCallMode('video')
             await peer.setRemoteDescription(new RTCSessionDescription(message.offer))
             const answer = await peer.createAnswer()
-            await peer.setLocalDescription(answer)
-            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, answer: { type: answer.type, sdp: answer.sdp } }))
+            const tunedSdp = enhanceSdpQuality(answer.sdp, callQualityPrefsRef.current)
+            await peer.setLocalDescription({ type: answer.type, sdp: tunedSdp })
+            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, answer: { type: answer.type, sdp: tunedSdp } }))
           } catch {
             setCallStatus('Could not switch call mode')
           }
@@ -2723,14 +2745,65 @@ function App() {
     const next = { ...audioPrefs, ...patch }
     setAudioPrefs(next)
     saveAudioPrefs(next)
-    if (streamRef.current && (patch.echoCancellation !== undefined || patch.noiseSuppression !== undefined)) {
-      for (const track of streamRef.current.getAudioTracks()) {
+    const targetAudioTracks = rawAudioStreamRef.current?.getAudioTracks() ?? streamRef.current?.getAudioTracks() ?? []
+    if (targetAudioTracks.length && (patch.echoCancellation !== undefined || patch.noiseSuppression !== undefined)) {
+      const isNatural = callQualityPrefsRef.current.audioMode === 'natural'
+      for (const track of targetAudioTracks) {
         try {
           await track.applyConstraints({
             echoCancellation: next.echoCancellation,
-            noiseSuppression: next.noiseSuppression,
+            noiseSuppression: isNatural ? false : next.noiseSuppression,
           })
         } catch { /* unsupported constraint */ }
+      }
+    }
+  }
+
+  const updateCallQualityPref = async (patch: Partial<CallQualityPrefs>) => {
+    const next: CallQualityPrefs = { ...callQualityPrefsRef.current, ...patch }
+    callQualityPrefsRef.current = next
+    setCallQualityPrefs(next)
+    saveCallQualityPrefs(next)
+
+    // Live-update real-time Web Audio DSP processor
+    voiceEnhancerRef.current?.update(next)
+
+    // Live-update raw microphone constraints when mode or AGC changes
+    if (patch.audioMode !== undefined || patch.autoGainControl !== undefined) {
+      const rawTracks = rawAudioStreamRef.current?.getAudioTracks() ?? []
+      const isNatural = next.audioMode === 'natural'
+      for (const track of rawTracks) {
+        try {
+          await track.applyConstraints({
+            echoCancellation: audioPrefs.echoCancellation,
+            noiseSuppression: isNatural ? false : audioPrefs.noiseSuppression,
+            autoGainControl: isNatural ? false : next.autoGainControl,
+          })
+        } catch { /* unsupported constraint */ }
+      }
+      const audioSender = peerRef.current?.getSenders().find(s => s.track?.kind === 'audio')
+      if (audioSender) await optimizeAudioSender(audioSender, next.audioMode)
+    }
+
+    // Live-update outgoing video sender bitrate & capture mode when quality preset changes
+    if (patch.videoPreset !== undefined && peerRef.current && callMode === 'video' && !screenSharing) {
+      const videoSender = peerRef.current.getSenders().find(s => s.track?.kind === 'video')
+      if (videoSender) {
+        await optimizeVideoSender(videoSender, peerRef.current, next.videoPreset, false)
+        const track = videoSender.track
+        if (track && typeof track.applyConstraints === 'function') {
+          try {
+            const dims = next.videoPreset === 'max' ? { width: 3840, height: 2160, fps: 60 }
+              : next.videoPreset === '1080p' ? { width: 1920, height: 1080, fps: 60 }
+                : next.videoPreset === '720p' ? { width: 1280, height: 720, fps: 30 }
+                  : { width: 854, height: 480, fps: 30 }
+            await track.applyConstraints({
+              width: { ideal: dims.width },
+              height: { ideal: dims.height },
+              frameRate: { ideal: dims.fps },
+            })
+          } catch { /* driver declined live resize */ }
+        }
       }
     }
   }
@@ -3401,20 +3474,38 @@ function App() {
     setCallSeconds(0)
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: effectiveMode === 'video',
-        audio: {
-          echoCancellation: audioPrefs.echoCancellation,
-          noiseSuppression: audioPrefs.noiseSuppression,
-        },
-      })
+      const qualityPrefs = callQualityPrefsRef.current
+      const rawAudioStream = await captureBestAudioStream(selectedMicrophone || undefined, audioPrefs, qualityPrefs)
+      rawAudioStream.getAudioTracks().forEach(track => { track.enabled = micEnabled })
+      rawAudioStreamRef.current = rawAudioStream
+
+      const enhancer = createVoiceEnhancer(rawAudioStream, qualityPrefs)
+      voiceEnhancerRef.current = enhancer
+      const outgoingAudioTrack = enhancer ? enhancer.track : rawAudioStream.getAudioTracks()[0]
+      if (outgoingAudioTrack) outgoingAudioTrack.enabled = micEnabled
+
+      const combinedLocal = new MediaStream()
+      if (outgoingAudioTrack) combinedLocal.addTrack(outgoingAudioTrack)
+
+      if (effectiveMode === 'video') {
+        const videoStream = await captureBestVideoStream(selectedCamera || undefined, qualityPrefs.videoPreset)
+        videoStream.getVideoTracks().forEach(track => {
+          track.enabled = cameraEnabled
+          combinedLocal.addTrack(track)
+        })
+      }
+
+      const stream = combinedLocal
       streamRef.current = stream
-      stream.getAudioTracks().forEach(track => { track.enabled = micEnabled })
-      stream.getVideoTracks().forEach(track => { track.enabled = cameraEnabled && effectiveMode === 'video' })
       setLocalStream(stream)
 
       const peer = new RTCPeerConnection({ iceServers: getIceServers() })
       stream.getTracks().forEach(track => peer.addTrack(track, stream))
+
+      const videoSender = peer.getSenders().find(s => s.track?.kind === 'video')
+      const audioSender = peer.getSenders().find(s => s.track?.kind === 'audio')
+      await optimizeVideoSender(videoSender, peer, qualityPrefs.videoPreset, false)
+      await optimizeAudioSender(audioSender, qualityPrefs.audioMode)
 
       peer.ontrack = event => {
         const combined = remoteStreamRef.current ?? new MediaStream()
@@ -3481,20 +3572,22 @@ function App() {
           try { await peer.addIceCandidate(new RTCIceCandidate(candidate)) } catch { /* ignore stale candidate */ }
         }
         const answer = await peer.createAnswer()
-        await peer.setLocalDescription(answer)
+        const tunedSdp = enhanceSdpQuality(answer.sdp, qualityPrefs)
+        await peer.setLocalDescription({ type: answer.type, sdp: tunedSdp })
         signalingRef.current?.send(JSON.stringify({
           type: 'answer',
           to: partnerName,
-          answer: { type: answer.type, sdp: answer.sdp },
+          answer: { type: answer.type, sdp: tunedSdp },
         }))
       } else {
         pendingIceRef.current = []
         const offer = await peer.createOffer()
-        await peer.setLocalDescription(offer)
+        const tunedSdp = enhanceSdpQuality(offer.sdp, qualityPrefs)
+        await peer.setLocalDescription({ type: offer.type, sdp: tunedSdp })
         signalingRef.current?.send(JSON.stringify({
           type: 'offer',
           to: partnerName,
-          offer: { type: offer.type, sdp: offer.sdp },
+          offer: { type: offer.type, sdp: tunedSdp },
           mode: effectiveMode,
         }))
       }
@@ -3506,38 +3599,51 @@ function App() {
             const stats = await peer.getStats()
             let packetLoss = 0
             let packets = 0
+            let rttMs: number | null = null
+            let resolution = ''
+            let recvResolution = ''
+            let fps: number | null = null
+            let codec = ''
+            let bitrateKbps: number | null = null
+            let audioBitrateKbps: number | null = null
+            const now = Date.now()
+
             stats.forEach(report => {
               if (report.type === 'remote-inbound-rtp' && typeof report.packetsLost === 'number') {
                 packetLoss += report.packetsLost
                 packets += report.packetsReceived ?? 0
               }
-              if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-                if (typeof report.currentRoundTripTime === 'number') {
-                  const rtt = report.currentRoundTripTime
-                  setConnectionQuality(rtt > 0.35 ? 'Poor' : rtt > 0.15 ? 'Fair' : 'Good')
-                }
-              }
-            })
-            let rttMs: number | null = null
-            let resolution = ''
-            let bitrateKbps: number | null = null
-            stats.forEach(report => {
               if (report.type === 'candidate-pair' && report.state === 'succeeded' && typeof report.currentRoundTripTime === 'number') {
-                rttMs = Math.round(report.currentRoundTripTime * 1000)
+                const rtt = report.currentRoundTripTime
+                rttMs = Math.round(rtt * 1000)
+                setConnectionQuality(rtt > 0.35 ? 'Poor' : rtt > 0.15 ? 'Fair' : 'Good')
               }
               if (report.type === 'outbound-rtp' && report.kind === 'video') {
                 if (report.frameWidth && report.frameHeight) resolution = `${report.frameWidth}×${report.frameHeight}`
+                if (typeof report.framesPerSecond === 'number') fps = Math.round(report.framesPerSecond)
+                if (report.codecId) {
+                  const codecReport = stats.get(report.codecId) as { mimeType?: string } | undefined
+                  if (codecReport?.mimeType) codec = codecReport.mimeType.replace(/^video\//i, '').toUpperCase()
+                }
                 if (typeof report.bytesSent === 'number') {
-                  const now = Date.now()
                   if (lastBytesRef.current.ts > 0 && now > lastBytesRef.current.ts) {
                     bitrateKbps = Math.max(0, Math.round(((report.bytesSent - lastBytesRef.current.bytes) * 8) / (now - lastBytesRef.current.ts)))
                   }
                   lastBytesRef.current = { bytes: report.bytesSent, ts: now }
                 }
               }
+              if (report.type === 'outbound-rtp' && report.kind === 'audio' && typeof report.bytesSent === 'number') {
+                if (lastAudioBytesRef.current.ts > 0 && now > lastAudioBytesRef.current.ts) {
+                  audioBitrateKbps = Math.max(0, Math.round(((report.bytesSent - lastAudioBytesRef.current.bytes) * 8) / (now - lastAudioBytesRef.current.ts)))
+                }
+                lastAudioBytesRef.current = { bytes: report.bytesSent, ts: now }
+              }
+              if (report.type === 'inbound-rtp' && report.kind === 'video' && report.frameWidth && report.frameHeight) {
+                recvResolution = `${report.frameWidth}×${report.frameHeight}`
+              }
             })
             const lossPct = packets + packetLoss > 0 ? Math.round((packetLoss / (packets + packetLoss)) * 100) : 0
-            setCallStats({ rttMs, bitrateKbps, packetLossPct: lossPct, resolution })
+            setCallStats({ rttMs, bitrateKbps, audioBitrateKbps, packetLossPct: lossPct, resolution, recvResolution, fps, codec })
             if (lossPct > 10 || (rttMs !== null && rttMs > 400)) {
               setConnectionQuality('Poor')
               setPoorNetworkVideoPrompt(true)
@@ -3545,10 +3651,14 @@ function App() {
               setPoorNetworkVideoPrompt(false)
             }
           } catch { /* stats unavailable */ }
-        }, 3000)
+        }, 2000)
         ;(window as any).__liquidCommQualityTimer = qualityTimer
       }
     } catch (error) {
+      voiceEnhancerRef.current?.dispose()
+      voiceEnhancerRef.current = null
+      rawAudioStreamRef.current?.getTracks().forEach(track => track.stop())
+      rawAudioStreamRef.current = null
       peerRef.current?.close()
       peerRef.current = null
       streamRef.current?.getTracks().forEach(track => track.stop())
@@ -3573,6 +3683,10 @@ function App() {
     if (notifyPeer && signalingRef.current?.readyState === WebSocket.OPEN && activeUser) {
       signalingRef.current.send(JSON.stringify({ type: 'call_end', to: partnerOfUser(activeUser.username) }))
     }
+    voiceEnhancerRef.current?.dispose()
+    voiceEnhancerRef.current = null
+    rawAudioStreamRef.current?.getTracks().forEach(track => track.stop())
+    rawAudioStreamRef.current = null
     streamRef.current?.getTracks().forEach(track => track.stop())
     peerRef.current?.getSenders().forEach(sender => sender.track?.stop())
     peerRef.current?.close()
@@ -3581,6 +3695,8 @@ function App() {
     remoteStreamRef.current = null
     pendingOfferRef.current = null
     pendingIceRef.current = []
+    lastBytesRef.current = { bytes: 0, ts: 0 }
+    lastAudioBytesRef.current = { bytes: 0, ts: 0 }
     if (localVideo.current) localVideo.current.srcObject = null
     if (remoteVideo.current) remoteVideo.current.srcObject = null
     setLocalStream(null)
@@ -3591,6 +3707,8 @@ function App() {
     setIncomingCall(false)
     setCallStatus(nextStatus)
     setConnectionQuality('Waiting')
+    setCallStats({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '' })
+    setLiveMicLevel(0)
     setCallSeconds(0)
     if ((window as any).__liquidCommQualityTimer) {
       window.clearInterval((window as any).__liquidCommQualityTimer)
@@ -3603,8 +3721,10 @@ function App() {
   endCallRef.current = endCall
 
   const toggleMic = () => {
-    streamRef.current?.getAudioTracks().forEach(track => { track.enabled = !micEnabled })
-    setMicEnabled(value => !value)
+    const nextEnabled = !micEnabled
+    streamRef.current?.getAudioTracks().forEach(track => { track.enabled = nextEnabled })
+    rawAudioStreamRef.current?.getAudioTracks().forEach(track => { track.enabled = nextEnabled })
+    setMicEnabled(nextEnabled)
   }
 
   const toggleCamera = () => {
@@ -3616,23 +3736,26 @@ function App() {
     const peer = peerRef.current
     if (!peer || !user || callMode === 'video') return
     try {
-      const cam = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+      const qualityPrefs = callQualityPrefsRef.current
+      const cam = await captureBestVideoStream(selectedCamera || undefined, qualityPrefs.videoPreset)
       const videoTrack = cam.getVideoTracks()[0]
       if (!videoTrack) return
       const existing = streamRef.current ?? new MediaStream()
       existing.addTrack(videoTrack)
       streamRef.current = existing
-      peer.addTrack(videoTrack, existing)
+      const videoSender = peer.addTrack(videoTrack, existing)
+      await optimizeVideoSender(videoSender, peer, qualityPrefs.videoPreset, false)
       setLocalStream(new MediaStream(existing.getTracks()))
       setCallMode('video')
       setCameraEnabled(true)
       const offer = await peer.createOffer()
-      await peer.setLocalDescription(offer)
+      const tunedSdp = enhanceSdpQuality(offer.sdp, qualityPrefs)
+      await peer.setLocalDescription({ type: offer.type, sdp: tunedSdp })
       signalingRef.current?.send(JSON.stringify({
         type: 'call_upgrade',
         to: partnerOfUser(user.username),
         mode: 'video',
-        offer: { type: offer.type, sdp: offer.sdp },
+        offer: { type: offer.type, sdp: tunedSdp },
       }))
     } catch {
       setCallStatus('Could not enable camera for video upgrade')
@@ -3642,28 +3765,56 @@ function App() {
   const toggleScreenShare = async () => {
     const peer = peerRef.current
     if (!peer) return
+    const qualityPrefs = callQualityPrefsRef.current
     if (screenSharing) {
       streamRef.current?.getVideoTracks().forEach(track => track.stop())
       setScreenSharing(false)
       try {
-        const camera = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        const camera = await captureBestVideoStream(selectedCamera || undefined, qualityPrefs.videoPreset)
         const cameraTrack = camera.getVideoTracks()[0]
         const sender = peer.getSenders().find(item => item.track?.kind === 'video')
         await sender?.replaceTrack(cameraTrack)
-        streamRef.current?.addTrack(cameraTrack)
-        setLocalStream(streamRef.current ? new MediaStream(streamRef.current.getTracks()) : camera)
+        await optimizeVideoSender(sender, peer, qualityPrefs.videoPreset, false)
+        const audioTracks = streamRef.current?.getAudioTracks() ?? []
+        const nextStream = new MediaStream([...audioTracks, cameraTrack])
+        streamRef.current = nextStream
+        setLocalStream(nextStream)
         setCameraEnabled(true)
       } catch { setCallStatus('Could not restore camera') }
       return
     }
     try {
-      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+      const display = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: 2560 },
+          height: { ideal: 1440 },
+          frameRate: { ideal: 60 },
+        },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      })
       const displayTrack = display.getVideoTracks()[0]
+      if (displayTrack && 'contentHint' in displayTrack) {
+        try { displayTrack.contentHint = 'detail' } catch { /* ignore */ }
+      }
       const sender = peer.getSenders().find(item => item.track?.kind === 'video')
       await sender?.replaceTrack(displayTrack)
+      await optimizeVideoSender(sender, peer, qualityPrefs.videoPreset, true)
       displayTrack.onended = () => {
         setScreenSharing(false)
-        toggleScreenShare().catch(() => undefined)
+        captureBestVideoStream(selectedCamera || undefined, callQualityPrefsRef.current.videoPreset)
+          .then(async camera => {
+            const camTrack = camera.getVideoTracks()[0]
+            if (!camTrack) return
+            const activeSender = peerRef.current?.getSenders().find(item => item.track?.kind === 'video')
+            await activeSender?.replaceTrack(camTrack)
+            await optimizeVideoSender(activeSender, peerRef.current, callQualityPrefsRef.current.videoPreset, false)
+            const audioTracks = streamRef.current?.getAudioTracks() ?? []
+            const restored = new MediaStream([...audioTracks, camTrack])
+            streamRef.current = restored
+            setLocalStream(restored)
+            setCameraEnabled(true)
+          })
+          .catch(() => setCallStatus('Could not restore camera'))
       }
       setScreenSharing(true)
       setLocalStream(display)
@@ -3991,13 +4142,24 @@ function App() {
     refreshDevices()
   }, [showDeviceSettings])
 
+  // Live mic level meter inside Device Settings during an active call
+  useEffect(() => {
+    if (!showDeviceSettings || !callActive) { setLiveMicLevel(0); return }
+    const timer = window.setInterval(() => {
+      setLiveMicLevel(voiceEnhancerRef.current ? voiceEnhancerRef.current.getLevel() : 0)
+    }, 60)
+    return () => window.clearInterval(timer)
+  }, [showDeviceSettings, callActive])
+
   const switchCamera = async (deviceId: string) => {
     if (!peerRef.current || !streamRef.current) return
     try {
-      const replacement = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId } }, audio: false })
+      const qualityPrefs = callQualityPrefsRef.current
+      const replacement = await captureBestVideoStream(deviceId, qualityPrefs.videoPreset)
       const replacementTrack = replacement.getVideoTracks()[0]
       const sender = peerRef.current.getSenders().find(item => item.track?.kind === 'video')
       await sender?.replaceTrack(replacementTrack)
+      await optimizeVideoSender(sender, peerRef.current, qualityPrefs.videoPreset, false)
       streamRef.current.getVideoTracks().forEach(track => track.stop())
       const oldAudioTracks = streamRef.current.getAudioTracks()
       const newStream = new MediaStream([...oldAudioTracks, replacementTrack])
@@ -4013,15 +4175,26 @@ function App() {
   const switchMicrophone = async (deviceId: string) => {
     if (!peerRef.current) return
     try {
-      const replacement = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } }, video: false })
-      const replacementTrack = replacement.getAudioTracks()[0]
+      const qualityPrefs = callQualityPrefsRef.current
+      const replacementRaw = await captureBestAudioStream(deviceId, audioPrefs, qualityPrefs)
+      replacementRaw.getAudioTracks().forEach(track => { track.enabled = micEnabled })
+      voiceEnhancerRef.current?.dispose()
+      rawAudioStreamRef.current?.getTracks().forEach(track => track.stop())
+      rawAudioStreamRef.current = replacementRaw
+
+      const enhancer = createVoiceEnhancer(replacementRaw, qualityPrefs)
+      voiceEnhancerRef.current = enhancer
+      const replacementTrack = enhancer ? enhancer.track : replacementRaw.getAudioTracks()[0]
       replacementTrack.enabled = micEnabled
+
       const sender = peerRef.current.getSenders().find(item => item.track?.kind === 'audio')
       await sender?.replaceTrack(replacementTrack)
-      streamRef.current?.getAudioTracks().forEach(track => track.stop())
+      await optimizeAudioSender(sender, qualityPrefs.audioMode)
       if (streamRef.current) {
-        streamRef.current.addTrack(replacementTrack)
-        setLocalStream(new MediaStream(streamRef.current.getTracks()))
+        const videoTracks = streamRef.current.getVideoTracks()
+        const nextStream = new MediaStream([...videoTracks, replacementTrack])
+        streamRef.current = nextStream
+        setLocalStream(nextStream)
       }
       setSelectedMicrophone(deviceId)
     } catch {
@@ -4205,17 +4378,41 @@ function App() {
         )}
 
         {callActive && (
-          <section className="call-stage" ref={callStageRef} onDoubleClick={toggleFullscreen}>
-            <video ref={remoteVideo} className="remote-video" autoPlay playsInline onLoadedMetadata={() => setRemoteVideoReady(true)} />
+          <section className={`call-stage${callQualityPrefs.fitMode === 'cover' ? ' fit-cover' : ''}`} ref={callStageRef} onDoubleClick={toggleFullscreen}>
+            <video
+              ref={remoteVideo}
+              className={`remote-video${callQualityPrefs.vividVideo ? ' vivid-video' : ''}`}
+              autoPlay
+              playsInline
+              onLoadedMetadata={() => setRemoteVideoReady(true)}
+            />
             {!remoteVideoReady && remoteStream && <div className="video-loading">Waiting for remote video…</div>}
             {(!remoteStream || callMode === 'audio') && (
-              <div className="remote-placeholder"><div className={`placeholder-avatar${remoteSpeaking ? ' speaking-ring' : ''}`}>{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'Audio call connected' : 'Waiting for camera'}</span></div>
+              <div className="remote-placeholder"><div className={`placeholder-avatar${remoteSpeaking ? ' speaking-ring' : ''}`}>{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'HD audio call connected' : 'Waiting for camera'}</span></div>
             )}
             {networkNotice && <div className="network-banner">{networkNotice}</div>}
 
             <div className="call-topbar">
-              <div><span className={`connection-dot ${callStatus === 'Connected' ? 'connected' : ''}`} /><strong>{callStatus}</strong></div>
+              <div>
+                <span className={`connection-dot ${callStatus === 'Connected' ? 'connected' : ''}`} />
+                <strong>{callStatus}</strong>
+                {callQualityPrefs.audioMode !== 'natural' && (
+                  <span className="call-pill nc-pill" title="Noise cancellation & voice clarity DSP active">
+                    {callQualityPrefs.audioMode === 'studio' ? 'STUDIO' : 'NC PRO'}
+                  </span>
+                )}
+              </div>
               <div className="call-meta">
+                {callMode === 'video' && (callStats.recvResolution || callStats.resolution) && (
+                  <span className="call-pill hd-pill" title={`Sending ${callStats.resolution || '—'} · Receiving ${callStats.recvResolution || '—'}${callStats.codec ? ` · ${callStats.codec}` : ''}`}>
+                    {(() => {
+                      const res = callStats.recvResolution || callStats.resolution
+                      const h = Number(res.split('×')[1] || 0)
+                      const label = h >= 2000 ? '4K' : h >= 1400 ? '2K' : h >= 1000 ? '1080p' : h >= 700 ? '720p' : h >= 450 ? '480p' : res
+                      return `${label}${callStats.fps ? ` · ${callStats.fps}fps` : ''}`
+                    })()}
+                  </span>
+                )}
                 {callStatus === 'Connected' && <span>{Math.floor(callSeconds / 60).toString().padStart(2, '0')}:{(callSeconds % 60).toString().padStart(2, '0')}</span>}
                 <button type="button" className="stats-toggle-btn" title="Toggle call stats" onClick={() => setShowCallStats(v => !v)}>
                   <Wifi size={13} /> {connectionQuality}
@@ -4246,7 +4443,21 @@ function App() {
               onPointerCancel={handlePipPointerUp}
               title="Drag to move preview"
             >
-              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline className={audioPrefs.privacyBlur ? 'privacy-blur-video' : undefined} /> : <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>}
+              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? (
+                <video
+                  ref={localVideo}
+                  autoPlay
+                  muted
+                  playsInline
+                  className={[
+                    audioPrefs.privacyBlur ? 'privacy-blur-video' : '',
+                    callQualityPrefs.mirrorSelf && !screenSharing ? 'mirrored-video' : '',
+                    callQualityPrefs.vividVideo ? 'vivid-video' : '',
+                  ].filter(Boolean).join(' ') || undefined}
+                />
+              ) : (
+                <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>
+              )}
               <div className="local-name">{myDisplayName}</div>
             </div>
 
@@ -4267,6 +4478,8 @@ function App() {
               {callMode === 'audio' && <button aria-label="Switch to video call" title="Upgrade to video" onClick={upgradeCallToVideo}><Video size={19} /></button>}
               {callMode === 'video' && <button aria-label={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} title={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} className={cameraEnabled ? '' : 'off'} onClick={toggleCamera}>{cameraEnabled ? <Video size={19} /> : <VideoOff size={19} />}</button>}
               {callMode === 'video' && <button aria-label={screenSharing ? 'Stop screen sharing' : 'Share screen'} title={screenSharing ? 'Stop screen sharing' : 'Share screen'} className={screenSharing ? 'active' : ''} onClick={toggleScreenShare}><ScreenShare size={19} /></button>}
+              {callMode === 'video' && <button aria-label={callQualityPrefs.fitMode === 'cover' ? 'Fit full video' : 'Fill screen'} title={callQualityPrefs.fitMode === 'cover' ? 'Fit full video' : 'Fill screen'} className={callQualityPrefs.fitMode === 'cover' ? 'active' : ''} onClick={() => updateCallQualityPref({ fitMode: callQualityPrefs.fitMode === 'cover' ? 'contain' : 'cover' })}><Scan size={18} /></button>}
+              {callMode === 'video' && <button aria-label="Mirror self view" title={callQualityPrefs.mirrorSelf ? 'Disable mirror' : 'Mirror my camera'} className={callQualityPrefs.mirrorSelf ? 'active' : ''} onClick={() => updateCallQualityPref({ mirrorSelf: !callQualityPrefs.mirrorSelf })}><FlipHorizontal2 size={18} /></button>}
               <button aria-label="Toggle in-call chat" title="In-call chat" className={`pip-chat-btn${callChatOpen ? ' active' : ''}`} onClick={() => setCallChatOpen(v => !v)}>
                 <MessageSquare size={18} />
                 {callUnreadCount > 0 && !callChatOpen && <span className="unread-dot">{callUnreadCount}</span>}
@@ -5156,9 +5369,49 @@ function App() {
               </select>
             </div>
             <div className="setting-group">
-              <label>Audio &amp; Privacy</label>
+              <label>Video Quality</label>
+              <select
+                aria-label="Video quality preset"
+                value={callQualityPrefs.videoPreset}
+                onChange={e => updateCallQualityPref({ videoPreset: e.target.value as VideoQualityPreset })}
+              >
+                <option value="max">Max — Best camera output (up to 4K · 60fps)</option>
+                <option value="1080p">Full HD (1080p · 60fps)</option>
+                <option value="720p">Balanced HD (720p · 30fps)</option>
+                <option value="480p">Data Saver (480p · 30fps)</option>
+              </select>
+            </div>
+            <div className="setting-group">
+              <label>Audio Engine</label>
+              <select
+                aria-label="Audio mode preset"
+                value={callQualityPrefs.audioMode}
+                onChange={e => updateCallQualityPref({ audioMode: e.target.value as AudioModePreset })}
+              >
+                <option value="voice_pro">Voice Pro — Noise Cancel + Clarity EQ</option>
+                <option value="studio">Studio Clear — Wideband Stereo (128 kbps)</option>
+                <option value="natural">Natural — Raw Microphone</option>
+              </select>
+              {callActive && (
+                <div className="mic-meter-wrap" aria-label="Live microphone input level">
+                  <div className="mic-meter-fill" style={{ width: `${Math.round(liveMicLevel * 100)}%` }} />
+                </div>
+              )}
+            </div>
+            <div className="setting-group">
+              <label>Noise Cancellation &amp; Voice DSP</label>
               <label className="check-row"><input type="checkbox" checked={audioPrefs.echoCancellation} onChange={e => updateAudioPref({ echoCancellation: e.target.checked })} /> Echo cancellation</label>
               <label className="check-row"><input type="checkbox" checked={audioPrefs.noiseSuppression} onChange={e => updateAudioPref({ noiseSuppression: e.target.checked })} /> Noise suppression</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.autoGainControl} onChange={e => updateCallQualityPref({ autoGainControl: e.target.checked })} /> Auto gain control</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.highPassFilter} onChange={e => updateCallQualityPref({ highPassFilter: e.target.checked })} /> Hum &amp; wind cut (85 Hz filter)</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.noiseGate} onChange={e => updateCallQualityPref({ noiseGate: e.target.checked })} /> Smart adaptive noise gate</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.voiceClarityEq} onChange={e => updateCallQualityPref({ voiceClarityEq: e.target.checked })} /> Voice clarity EQ</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.compressor} onChange={e => updateCallQualityPref({ compressor: e.target.checked })} /> Auto-level voice compressor</label>
+            </div>
+            <div className="setting-group">
+              <label>Video Look</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.mirrorSelf} onChange={e => updateCallQualityPref({ mirrorSelf: e.target.checked })} /> Mirror my camera preview</label>
+              <label className="check-row"><input type="checkbox" checked={callQualityPrefs.vividVideo} onChange={e => updateCallQualityPref({ vividVideo: e.target.checked })} /> Vivid contrast &amp; color boost</label>
               <label className="check-row"><input type="checkbox" checked={audioPrefs.privacyBlur} onChange={e => updateAudioPref({ privacyBlur: e.target.checked })} /> Soft privacy blur (my video)</label>
             </div>
             <button className="primary-button" onClick={async () => {

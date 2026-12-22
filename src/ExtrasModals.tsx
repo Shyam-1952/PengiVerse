@@ -166,8 +166,12 @@ export function ChangelogModal({ onClose }: { onClose: () => void }) {
 export type CallLiveStats = {
   rttMs: number | null
   bitrateKbps: number | null
+  audioBitrateKbps?: number | null
   packetLossPct: number | null
   resolution: string
+  recvResolution?: string
+  fps?: number | null
+  codec?: string
 }
 
 export function CallStatsOverlay({
@@ -185,9 +189,12 @@ export function CallStatsOverlay({
       </div>
       <div className="call-stats-grid">
         <div><small>Latency</small><strong>{stats.rttMs !== null ? `${stats.rttMs} ms` : '—'}</strong></div>
+        <div><small>Video</small><strong>{stats.resolution ? `${stats.resolution}${stats.fps ? ` @ ${stats.fps}fps` : ''}` : 'Audio'}</strong></div>
+        <div><small>Received</small><strong>{stats.recvResolution || '—'}</strong></div>
         <div><small>Bitrate</small><strong>{stats.bitrateKbps !== null ? `${stats.bitrateKbps} kbps` : '—'}</strong></div>
+        <div><small>Audio</small><strong>{stats.audioBitrateKbps !== undefined && stats.audioBitrateKbps !== null ? `${stats.audioBitrateKbps} kbps` : '—'}</strong></div>
+        <div><small>Codec</small><strong>{stats.codec || '—'}</strong></div>
         <div><small>Loss</small><strong>{stats.packetLossPct !== null ? `${stats.packetLossPct}%` : '—'}</strong></div>
-        <div><small>Video</small><strong>{stats.resolution || 'Audio'}</strong></div>
       </div>
     </div>
   )
