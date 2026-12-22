@@ -439,12 +439,32 @@ export class DriveStorage {
       const next = existing.map(item => {
         if (!item || !idSet.has(item.id) || item.to !== reader || item.readAt) return item
         changed = true
-        return { ...item, readAt }
+        return { ...item, deliveredAt: item.deliveredAt || readAt, readAt }
       })
       if (!changed) return false
       const fileId = await this.ensureMessagesFile()
       await this.updateFileContent(fileId, Buffer.from(JSON.stringify(next), 'utf8'), 'application/json')
       return true
+    })
+    this.writeQueue = job.catch(() => undefined)
+    return job
+  }
+
+  markMessagesDeliveredForUser(recipient, deliveredAt = Date.now()) {
+    if (!this.isEnabled() || !recipient) return Promise.resolve([])
+    let deliveredIds = []
+    const job = this.writeQueue.then(async () => {
+      const existing = await this.loadMessages()
+      deliveredIds = []
+      const next = existing.map(item => {
+        if (!item || item.to !== recipient || item.deliveredAt || item.readAt || item.deleted) return item
+        deliveredIds.push(item.id)
+        return { ...item, deliveredAt }
+      })
+      if (!deliveredIds.length) return []
+      const fileId = await this.ensureMessagesFile()
+      await this.updateFileContent(fileId, Buffer.from(JSON.stringify(next), 'utf8'), 'application/json')
+      return deliveredIds
     })
     this.writeQueue = job.catch(() => undefined)
     return job

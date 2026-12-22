@@ -1103,6 +1103,17 @@ wss.on('connection', socket => {
           online: true,
         })
       }
+      if (drive.isEnabled()) {
+        const deliveredAt = Date.now()
+        drive.markMessagesDeliveredForUser(user, deliveredAt)
+          .then(deliveredIds => {
+            if (deliveredIds.length > 0) {
+              const notify = users.get(partnerOf(user))
+              if (notify) send(notify, { type: 'delivered_receipt', from: user, messageIds: deliveredIds, deliveredAt })
+            }
+          })
+          .catch(() => undefined)
+      }
       return
     }
 
@@ -1147,6 +1158,8 @@ wss.on('connection', socket => {
         ...(expiresAt ? { expiresAt } : {}),
       }
       const destination = users.get(partnerOf(user))
+      const deliveredAt = destination ? Date.now() : undefined
+      if (deliveredAt) record.deliveredAt = deliveredAt
       if (drive.isEnabled()) {
         drive.appendMessage(record).catch(err => {
           console.error('Drive message save failed:', err.message)
@@ -1160,14 +1173,14 @@ wss.on('connection', socket => {
           tag: 'pengiverse-msg',
         }).catch(() => undefined)
         if (drive.isEnabled()) {
-          send(socket, { type: 'delivery', id: message.id, status: 'delivered', stored: true })
+          send(socket, { type: 'delivery', id: message.id, status: 'sent', stored: true })
         } else {
           send(socket, { type: 'delivery_error', id: message.id, error: 'Recipient is offline' })
         }
         return
       }
       send(destination, { type: 'message', ...record })
-      send(socket, { type: 'delivery', id: message.id, status: 'delivered' })
+      send(socket, { type: 'delivery', id: message.id, status: 'delivered', deliveredAt })
       return
     }
 
@@ -1194,13 +1207,21 @@ wss.on('connection', socket => {
         ...(expiresAt ? { expiresAt } : {}),
       }
       const destination = users.get(partnerOf(user))
+      const deliveredAt = destination ? Date.now() : undefined
+      if (deliveredAt) record.deliveredAt = deliveredAt
       if (drive.isEnabled()) {
         drive.appendMessage(record).catch(err => console.error('Drive media record save failed:', err.message))
       }
       if (destination) {
         send(destination, { type: 'drive_file', ...record })
       }
-      send(socket, { type: 'file_ack', id: message.id, stored: drive.isEnabled() })
+      send(socket, {
+        type: 'file_ack',
+        id: message.id,
+        status: destination ? 'delivered' : 'sent',
+        ...(deliveredAt ? { deliveredAt } : {}),
+        stored: drive.isEnabled(),
+      })
       return
     }
 
@@ -1413,10 +1434,12 @@ const dispatchScheduledItem = item => {
     ...(item.replyTo ? { replyTo: item.replyTo } : {}),
     ...(expiresAt ? { expiresAt } : {}),
   }
+  const dest = users.get(item.to)
+  const deliveredAt = dest ? sentAt : undefined
+  if (deliveredAt) record.deliveredAt = deliveredAt
   if (drive.isEnabled()) {
     drive.appendMessage(record).catch(err => console.error('Drive scheduled dispatch save failed:', err.message))
   }
-  const dest = users.get(item.to)
   if (dest) {
     send(dest, { type: 'message', ...record })
   } else {
@@ -1428,7 +1451,11 @@ const dispatchScheduledItem = item => {
   }
   const senderSock = users.get(item.from)
   if (senderSock) {
-    send(senderSock, { type: 'scheduled_sent', ...record })
+    send(senderSock, {
+      type: 'scheduled_sent',
+      ...record,
+      deliveryStatus: dest ? 'delivered' : 'sent',
+    })
   }
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Check, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
 import {
   ACCENT_PRESETS,
   CURATED_STICKERS,
@@ -134,7 +134,8 @@ type Message = {
   iv?: string
   localCipher?: string
   localIv?: string
-  status?: 'pending' | 'sending' | 'delivered' | 'read' | 'failed'
+  status?: 'pending' | 'sending' | 'sent' | 'delivered' | 'read' | 'failed'
+  deliveredAt?: number
   readAt?: number
   fileMeta?: FileMeta
   transferProgress?: number
@@ -360,6 +361,7 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
   const [showEmoji, setShowEmoji] = useState(false)
+  const [tabVisible, setTabVisible] = useState(() => document.visibilityState === 'visible')
   const [showScheduled, setShowScheduled] = useState(false)
   const [scheduledItems, setScheduledItems] = useState<ScheduledItemView[]>([])
   const [scheduledBusy, setScheduledBusy] = useState(false)
@@ -952,7 +954,8 @@ function App() {
                 time: rec.time || '',
                 sentAt: rec.sentAt ?? Date.now(),
                 encrypted: true,
-                status: rec.readAt ? 'read' : 'delivered',
+                status: rec.readAt ? 'read' : rec.deliveredAt ? 'delivered' : 'sent',
+                deliveredAt: rec.deliveredAt,
                 readAt: rec.readAt,
                 fileMeta: rec.deleted ? undefined : meta,
                 driveStored: true,
@@ -998,7 +1001,8 @@ function App() {
                 encrypted: true,
                 cipher: rec.payload.cipher,
                 iv: rec.payload.iv,
-                status: rec.readAt ? 'read' : 'delivered',
+                status: rec.readAt ? 'read' : rec.deliveredAt ? 'delivered' : 'sent',
+                deliveredAt: rec.deliveredAt,
                 readAt: rec.readAt,
                 driveStored: true,
                 ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
@@ -1271,7 +1275,8 @@ function App() {
               encrypted: true,
               cipher: message.payload?.cipher,
               iv: message.payload?.iv,
-              status: 'delivered',
+              status: message.deliveryStatus === 'sent' ? 'sent' : 'delivered',
+              deliveredAt: message.deliveredAt,
               driveStored: driveEnabledRef.current,
               ...(message.replyTo ? { replyTo: message.replyTo } : {}),
               ...(message.expiresAt ? { expiresAt: message.expiresAt } : {}),
@@ -1462,7 +1467,25 @@ function App() {
           }
         }
         if (message.type === 'delivery') {
-          setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'delivered' } : item))
+          const nextStatus: 'sent' | 'delivered' = message.status === 'sent' ? 'sent' : 'delivered'
+          setMessages(current => current.map(item => {
+            if (item.id !== message.id) return item
+            if (item.status === 'read' || item.readAt) return item
+            if (item.status === 'delivered' && nextStatus === 'sent') return item
+            return {
+              ...item,
+              status: nextStatus,
+              ...(typeof message.deliveredAt === 'number' ? { deliveredAt: message.deliveredAt } : {}),
+            }
+          }))
+        }
+        if (message.type === 'delivered_receipt' && Array.isArray(message.messageIds)) {
+          const idSet = new Set<string>(message.messageIds)
+          const deliveredAt = typeof message.deliveredAt === 'number' ? message.deliveredAt : Date.now()
+          setMessages(current => current.map(item => {
+            if (!idSet.has(item.id) || item.status === 'read' || item.readAt) return item
+            return { ...item, status: 'delivered', deliveredAt }
+          }))
         }
         if (message.type === 'delivery_error') {
           setDeliveryError(message.error)
@@ -1501,7 +1524,18 @@ function App() {
           return
         }
         if (message.type === 'file_ack') {
-          setMessages(current => current.map(item => item.id === message.id ? { ...item, status: 'delivered', transferProgress: 100, transferDirection: undefined } : item))
+          const nextStatus: 'sent' | 'delivered' = message.status === 'sent' ? 'sent' : 'delivered'
+          setMessages(current => current.map(item => {
+            if (item.id !== message.id) return item
+            const resolvedStatus = (item.status === 'read' || item.readAt) ? 'read' : nextStatus
+            return {
+              ...item,
+              status: resolvedStatus,
+              ...(typeof message.deliveredAt === 'number' ? { deliveredAt: message.deliveredAt } : {}),
+              transferProgress: 100,
+              transferDirection: undefined,
+            }
+          }))
         }
         if (message.type === 'file_cancel') {
           cancelledTransfersRef.current.add(message.id)
@@ -3033,12 +3067,12 @@ function App() {
           time,
           sentAt,
           encrypted: true,
-          status: 'delivered',
+          status: 'sending',
           fileMeta: meta,
           driveStored: true,
         }
         await saveMessage(persisted)
-        setMessages(current => current.map(item => item.id === id ? { ...item, transferProgress: 100, transferDirection: undefined, status: 'delivered' } : item))
+        setMessages(current => current.map(item => item.id === id ? { ...item, transferProgress: 100, transferDirection: undefined } : item))
       } catch (error: any) {
         uploadAbortsRef.current.delete(id)
         if (!cancelledTransfersRef.current.has(id) && !error?.aborted) {
@@ -3762,7 +3796,17 @@ function App() {
   }
 
   useEffect(() => {
-    if (!user || isLocked || !shouldFollowMessages || document.visibilityState !== 'visible') return
+    const onVis = () => setTabVisible(document.visibilityState === 'visible')
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('focus', onVis)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('focus', onVis)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!user || isLocked || !shouldFollowMessages || !tabVisible) return
     if (signalingRef.current?.readyState !== WebSocket.OPEN) return
     const unreadIds = messages
       .filter(m => m.sender !== user.username && !m.readAt && !m.deleted)
@@ -3776,7 +3820,7 @@ function App() {
       messageIds: unreadIds,
       readAt,
     }))
-  }, [messages, user, isLocked, shouldFollowMessages])
+  }, [messages, user, isLocked, shouldFollowMessages, tabVisible])
 
   const handleMessageScroll = () => {
     const element = messagesRef.current
@@ -4293,13 +4337,16 @@ function App() {
                     {message.time}
                     {isMine && !message.deleted && (
                       <>
-                        {message.status === 'pending' ? (
-                          <><Clock size={11} /> <span>Queued</span></>
+                        {message.status === 'failed' ? (
+                          <span className="receipt-failed">Failed</span>
+                        ) : message.status === 'pending' || message.status === 'sending' ? (
+                          <><Clock size={11} className="receipt-sending" /> <span>{message.status === 'pending' ? 'Queued' : 'Sending'}</span></>
+                        ) : message.status === 'sent' ? (
+                          <><Check size={13} className="receipt-sent" /> <span>Sent</span></>
+                        ) : (message.status === 'read' || message.readAt) ? (
+                          <><CheckCheck size={13} className="receipt-read" /> <span>Read</span></>
                         ) : (
-                          <>
-                            <CheckCheck size={13} className={message.status === 'read' || message.readAt ? 'receipt-read' : ''} />
-                            <span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : (message.status === 'read' || message.readAt) ? 'Read' : 'Delivered'}</span>
-                          </>
+                          <><CheckCheck size={13} className="receipt-delivered" /> <span>Delivered</span></>
                         )}
                       </>
                     )}
