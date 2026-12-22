@@ -1,5 +1,5 @@
 export type AccentId = 'indigo' | 'rose' | 'emerald' | 'ocean' | 'amber' | 'slate'
-export type WallpaperId = 'clean' | 'aurora' | 'dusk' | 'grid'
+export type WallpaperId = 'clean' | 'aurora' | 'dusk' | 'grid' | 'custom'
 export type ReactionMap = Record<string, string[]>
 
 export type ReplyRef = {
@@ -36,7 +36,131 @@ export const WALLPAPER_PRESETS: { id: WallpaperId; label: string }[] = [
   { id: 'dusk', label: 'Dusk' },
   { id: 'grid', label: 'Subtle Grid' },
   { id: 'clean', label: 'Minimal' },
+  { id: 'custom', label: 'Custom Image' },
 ]
+
+export type UserMood = {
+  emoji: string
+  label: string
+  updatedAt?: number
+}
+
+export const MOOD_PRESETS: { emoji: string; label: string }[] = [
+  { emoji: '🟢', label: 'Available' },
+  { emoji: '☕', label: 'Working' },
+  { emoji: '😴', label: 'Sleepy' },
+  { emoji: '🎬', label: 'Free tonight' },
+  { emoji: '💬', label: 'Miss you' },
+  { emoji: '🍜', label: 'Hungry' },
+  { emoji: '🎧', label: 'Vibing' },
+]
+
+export type StickerItem = {
+  id: string
+  name: string
+  dataUrl: string
+  createdAt: number
+}
+
+export type AudioPrefs = {
+  echoCancellation: boolean
+  noiseSuppression: boolean
+  privacyBlur: boolean
+}
+
+const CUSTOM_WALLPAPER_KEY = 'pengiverse-custom-wallpaper'
+const STICKERS_KEY = 'pengiverse-stickers'
+const AUDIO_PREFS_KEY = 'pengiverse-audio-prefs'
+
+export function loadCustomWallpaper(): string {
+  try { return localStorage.getItem(CUSTOM_WALLPAPER_KEY) || '' } catch { return '' }
+}
+
+export function saveCustomWallpaper(dataUrl: string) {
+  try {
+    if (dataUrl) localStorage.setItem(CUSTOM_WALLPAPER_KEY, dataUrl)
+    else localStorage.removeItem(CUSTOM_WALLPAPER_KEY)
+  } catch { /* quota */ }
+}
+
+export function loadStickers(): StickerItem[] {
+  try {
+    const raw = localStorage.getItem(STICKERS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((s): s is StickerItem => Boolean(s && typeof s.id === 'string' && typeof s.dataUrl === 'string')).slice(0, 24)
+      : []
+  } catch { return [] }
+}
+
+export function saveStickers(list: StickerItem[]) {
+  try { localStorage.setItem(STICKERS_KEY, JSON.stringify(list.slice(0, 24))) } catch { /* quota */ }
+}
+
+export function loadAudioPrefs(): AudioPrefs {
+  try {
+    const raw = localStorage.getItem(AUDIO_PREFS_KEY)
+    if (!raw) return { echoCancellation: true, noiseSuppression: true, privacyBlur: false }
+    const parsed = JSON.parse(raw) as Partial<AudioPrefs>
+    return {
+      echoCancellation: parsed.echoCancellation !== false,
+      noiseSuppression: parsed.noiseSuppression !== false,
+      privacyBlur: Boolean(parsed.privacyBlur),
+    }
+  } catch {
+    return { echoCancellation: true, noiseSuppression: true, privacyBlur: false }
+  }
+}
+
+export function saveAudioPrefs(prefs: AudioPrefs) {
+  try { localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(prefs)) } catch { /* ignore */ }
+}
+
+export async function compressImageToBlob(
+  file: Blob,
+  options: { maxDim?: number; quality?: number; mimeType?: string } = {},
+): Promise<Blob> {
+  const maxDim = options.maxDim ?? 1600
+  const quality = options.quality ?? 0.78
+  const mimeType = options.mimeType ?? 'image/jpeg'
+  if (typeof createImageBitmap !== 'function') return file
+  const bitmap = await createImageBitmap(file)
+  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height, 1))
+  const w = Math.max(1, Math.round(bitmap.width * scale))
+  const h = Math.max(1, Math.round(bitmap.height * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {
+    bitmap.close()
+    return file
+  }
+  ctx.drawImage(bitmap, 0, 0, w, h)
+  bitmap.close()
+  return await new Promise<Blob>(resolve => {
+    canvas.toBlob(b => resolve(b || file), mimeType, quality)
+  })
+}
+
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}
+
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, b64] = dataUrl.split(',')
+  const mime = header?.match(/data:([^;]+)/)?.[1] || 'image/webp'
+  const bin = atob(b64 || '')
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i)
+  return new Blob([out], { type: mime })
+}
 
 export const DISAPPEARING_OPTIONS: { ms: number; label: string }[] = [
   { ms: 0, label: 'Off' },
@@ -102,6 +226,12 @@ export function applyThemePreferences(prefs: UserPreferences) {
   root.style.setProperty('--accent', preset.color)
   root.style.setProperty('--lc-accent', preset.color)
   root.dataset.wallpaper = prefs.wallpaper
+  const customBg = prefs.wallpaper === 'custom' ? loadCustomWallpaper() : ''
+  if (customBg) {
+    root.style.setProperty('--custom-wallpaper-url', `url("${customBg}")`)
+  } else {
+    root.style.removeProperty('--custom-wallpaper-url')
+  }
 }
 
 export function formatDisappearingLabel(ms: number): string {

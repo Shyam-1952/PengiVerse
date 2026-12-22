@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { ExternalLink, Gamepad2, Pause, Play, RefreshCw, Send, Shuffle, Trash2, Tv, Undo2, X } from 'lucide-react'
+import { ExternalLink, Gamepad2, Pause, Play, RefreshCw, Send, Shuffle, Sparkles, Trash2, Tv, Undo2, X } from 'lucide-react'
+import type { AllGameScores } from './SpaceDrawer'
 
 const URL_REGEX = /(https?:\/\/[^\s<>]+)/i
 
@@ -73,6 +74,38 @@ export type WatchSyncState = {
   seq: number
 }
 
+declare global {
+  interface Window {
+    YT?: any
+    onYouTubeIframeAPIReady?: () => void
+  }
+}
+
+function loadYouTubeIframeApi(): Promise<any> {
+  if (window.YT?.Player) return Promise.resolve(window.YT)
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-yt-api]')
+    if (!existing) {
+      const s = document.createElement('script')
+      s.src = 'https://www.youtube.com/iframe_api'
+      s.async = true
+      s.dataset.ytApi = '1'
+      s.onerror = () => reject(new Error('YouTube API blocked'))
+      document.head.appendChild(s)
+    }
+    const prev = window.onYouTubeIframeAPIReady
+    window.onYouTubeIframeAPIReady = () => {
+      prev?.()
+      if (window.YT?.Player) resolve(window.YT)
+      else reject(new Error('YouTube API missing'))
+    }
+    window.setTimeout(() => {
+      if (window.YT?.Player) resolve(window.YT)
+      else reject(new Error('YouTube API timeout'))
+    }, 6000)
+  })
+}
+
 export function WatchTogetherModal({
   state,
   onSync,
@@ -83,27 +116,81 @@ export function WatchTogetherModal({
   onClose: () => void
 }) {
   const [urlInput, setUrlInput] = useState(state.url)
+  const [ytApiFallback, setYtApiFallback] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const ytHostRef = useRef<HTMLDivElement>(null)
+  const ytPlayerRef = useRef<any>(null)
+  const suppressRef = useRef(false)
   const ytId = state.url ? extractYouTubeId(state.url) : null
 
   useEffect(() => {
     setUrlInput(state.url)
   }, [state.url])
 
+  // YouTube IFrame API live sync
+  useEffect(() => {
+    if (!ytId || ytApiFallback || !ytHostRef.current) return
+    let cancelled = false
+    loadYouTubeIframeApi()
+      .then(YT => {
+        if (cancelled || !ytHostRef.current) return
+        ytPlayerRef.current?.destroy?.()
+        ytPlayerRef.current = new YT.Player(ytHostRef.current, {
+          videoId: ytId,
+          playerVars: { rel: 0, modestbranding: 1, playsinline: 1 },
+          events: {
+            onStateChange: (ev: any) => {
+              if (suppressRef.current) return
+              const t = ytPlayerRef.current?.getCurrentTime?.() || 0
+              if (ev.data === YT.PlayerState.PLAYING) onSync('play', { time: t })
+              else if (ev.data === YT.PlayerState.PAUSED) onSync('pause', { time: t })
+            },
+          },
+        })
+      })
+      .catch(() => {
+        if (!cancelled) setYtApiFallback(true)
+      })
+    return () => {
+      cancelled = true
+      ytPlayerRef.current?.destroy?.()
+      ytPlayerRef.current = null
+    }
+  }, [ytId, ytApiFallback])
+
+  // Apply remote sync state to YouTube player
+  useEffect(() => {
+    if (!ytId || !ytPlayerRef.current?.getCurrentTime) return
+    suppressRef.current = true
+    try {
+      const cur = ytPlayerRef.current.getCurrentTime() || 0
+      if (Math.abs(cur - (state.time || 0)) > 1.8) {
+        ytPlayerRef.current.seekTo?.(state.time || 0, true)
+      }
+      if (state.playing) ytPlayerRef.current.playVideo?.()
+      else ytPlayerRef.current.pauseVideo?.()
+    } catch { /* ignore player init race */ }
+    window.setTimeout(() => { suppressRef.current = false }, 350)
+  }, [state.seq, state.playing, state.time, ytId])
+
+  // Apply remote sync state to direct video/audio
   useEffect(() => {
     const el = videoRef.current
     if (!el || ytId) return
+    suppressRef.current = true
     if (Math.abs((el.currentTime || 0) - (state.time || 0)) > 1.5) {
       el.currentTime = state.time || 0
     }
     if (state.playing) el.play().catch(() => undefined)
     else el.pause()
+    window.setTimeout(() => { suppressRef.current = false }, 250)
   }, [state.seq, state.playing, state.time, ytId])
 
   const loadUrl = (e: React.FormEvent) => {
     e.preventDefault()
     const clean = urlInput.trim()
     if (!clean) return
+    setYtApiFallback(false)
     onSync('load', { url: clean, time: 0 })
   }
 
@@ -125,15 +212,32 @@ export function WatchTogetherModal({
             <button type="submit" className="secondary-button">Load</button>
           </form>
           {!state.url ? (
-            <p className="empty-recordings">Paste a YouTube or direct video/audio link to sync play/pause with your partner.</p>
+            <p className="empty-recordings">Paste a YouTube or direct video/audio link to sync play/pause and seeks live with your partner.</p>
           ) : ytId ? (
-            <div className="watch-frame-wrap">
-              <iframe
-                title="Watch Together YouTube"
-                src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(ytId)}?rel=0&modestbranding=1`}
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-              />
+            <div className="watch-media-wrap">
+              <div className="watch-frame-wrap">
+                {ytApiFallback ? (
+                  <iframe
+                    title="Watch Together YouTube"
+                    src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(ytId)}?rel=0&modestbranding=1`}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
+                ) : (
+                  <div ref={ytHostRef} className="yt-player-host" />
+                )}
+              </div>
+              {!ytApiFallback && (
+                <div className="watch-controls">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => onSync(state.playing ? 'pause' : 'play', { time: ytPlayerRef.current?.getCurrentTime?.() || 0 })}
+                  >
+                    {state.playing ? <><Pause size={14} /> Pause for both</> : <><Play size={14} /> Play for both</>}
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="watch-media-wrap">
@@ -142,9 +246,9 @@ export function WatchTogetherModal({
                 src={state.url}
                 controls
                 playsInline
-                onPlay={() => onSync('play', { time: videoRef.current?.currentTime || 0 })}
-                onPause={() => onSync('pause', { time: videoRef.current?.currentTime || 0 })}
-                onSeeked={() => onSync('seek', { time: videoRef.current?.currentTime || 0 })}
+                onPlay={() => { if (!suppressRef.current) onSync('play', { time: videoRef.current?.currentTime || 0 }) }}
+                onPause={() => { if (!suppressRef.current) onSync('pause', { time: videoRef.current?.currentTime || 0 }) }}
+                onSeeked={() => { if (!suppressRef.current) onSync('seek', { time: videoRef.current?.currentTime || 0 }) }}
               />
               <div className="watch-controls">
                 <button type="button" className="secondary-button" onClick={() => onSync(state.playing ? 'pause' : 'play', { time: videoRef.current?.currentTime || 0 })}>
@@ -163,9 +267,11 @@ const DOODLE_COLORS = ['#ffffff', '#ff6b8b', '#7c72f2', '#39b885', '#3b9be8', '#
 
 export function DoodlePadModal({
   onSend,
+  onSaveSticker,
   onClose,
 }: {
   onSend: (blob: Blob) => void
+  onSaveSticker?: (blob: Blob) => void
   onClose: () => void
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -244,6 +350,13 @@ export function DoodlePadModal({
     }, 'image/png')
   }
 
+  const saveSticker = () => {
+    if (!onSaveSticker) return
+    canvasRef.current?.toBlob(blob => {
+      if (blob) onSaveSticker(blob)
+    }, 'image/png')
+  }
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Doodle pad" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="gallery-panel doodle-panel">
@@ -272,6 +385,7 @@ export function DoodlePadModal({
             <div className="doodle-btns">
               <button type="button" className="secondary-button" onClick={undo} title="Undo"><Undo2 size={14} /></button>
               <button type="button" className="secondary-button" onClick={clear} title="Clear"><Trash2 size={14} /></button>
+              {onSaveSticker && <button type="button" className="secondary-button" onClick={saveSticker} title="Save as sticker"><Sparkles size={14} /></button>}
               <button type="button" className="primary-button compact-button" onClick={send}><Send size={14} /> Send</button>
             </div>
           </div>
@@ -300,6 +414,35 @@ export type GameState = {
   scores: { Admin: number; Penguin: number }
 }
 
+export type Connect4State = {
+  board: ('R' | 'Y' | '')[] // 6 rows * 7 cols = 42
+  turn: 'Admin' | 'Penguin'
+}
+
+export type RpsChoice = 'rock' | 'paper' | 'scissors' | ''
+export type RpsState = {
+  choices: { Admin: RpsChoice; Penguin: RpsChoice }
+  roundWinner: 'Admin' | 'Penguin' | 'draw' | null
+}
+
+export const MEMORY_EMOJIS = ['🐧', '💜', '🌙', '☕', '🎬', '🎧', '🍓', '✨']
+export type MemoryGameState = {
+  deck: string[] // 16 cards
+  flipped: number[]
+  matched: number[]
+  turn: 'Admin' | 'Penguin'
+  pairs: { Admin: number; Penguin: number }
+}
+
+export function createShuffledMemoryDeck(): string[] {
+  const arr = [...MEMORY_EMOJIS, ...MEMORY_EMOJIS]
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[arr[i], arr[j]] = [arr[j], arr[i]]
+  }
+  return arr
+}
+
 export function getWinner(board: ('X' | 'O' | '')[]): 'X' | 'O' | 'draw' | null {
   const lines = [
     [0, 1, 2], [3, 4, 5], [6, 7, 8],
@@ -312,14 +455,48 @@ export function getWinner(board: ('X' | 'O' | '')[]): 'X' | 'O' | 'draw' | null 
   return board.every(Boolean) ? 'draw' : null
 }
 
+export function getConnect4Winner(board: ('R' | 'Y' | '')[]): 'R' | 'Y' | 'draw' | null {
+  const rows = 6
+  const cols = 7
+  const at = (r: number, c: number) => (r >= 0 && r < rows && c >= 0 && c < cols ? board[r * cols + c] : '')
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      const v = at(r, c)
+      if (!v) continue
+      const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]]
+      for (const [dr, dc] of dirs) {
+        if (at(r + dr, c + dc) === v && at(r + 2 * dr, c + 2 * dc) === v && at(r + 3 * dr, c + 3 * dc) === v) return v
+      }
+    }
+  }
+  return board.every(Boolean) ? 'draw' : null
+}
+
+export function getRpsWinner(a: RpsChoice, b: RpsChoice): 'Admin' | 'Penguin' | 'draw' | null {
+  if (!a || !b) return null
+  if (a === b) return 'draw'
+  if ((a === 'rock' && b === 'scissors') || (a === 'paper' && b === 'rock') || (a === 'scissors' && b === 'paper')) return 'Admin'
+  return 'Penguin'
+}
+
 export function MiniGamesModal({
   myId,
   partnerName,
   myName,
+  allScores,
   game,
+  c4,
+  rps,
+  memory,
   promptIdx,
   onMove,
   onReset,
+  onC4Drop,
+  onC4Reset,
+  onRpsPick,
+  onRpsReset,
+  onMemoryFlip,
+  onMemoryReset,
   onNextPrompt,
   onSendPrompt,
   onClose,
@@ -327,18 +504,36 @@ export function MiniGamesModal({
   myId: 'Admin' | 'Penguin'
   partnerName: string
   myName: string
+  allScores: AllGameScores
   game: GameState
+  c4: Connect4State
+  rps: RpsState
+  memory: MemoryGameState
   promptIdx: number
   onMove: (index: number) => void
   onReset: () => void
+  onC4Drop: (col: number) => void
+  onC4Reset: () => void
+  onRpsPick: (choice: Exclude<RpsChoice, ''>) => void
+  onRpsReset: () => void
+  onMemoryFlip: (index: number) => void
+  onMemoryReset: () => void
   onNextPrompt: () => void
   onSendPrompt: (text: string) => void
   onClose: () => void
 }) {
+  const [tab, setTab] = useState<'ttt' | 'c4' | 'rps' | 'memory' | 'prompts'>('ttt')
   const winner = getWinner(game.board)
   const myMark = myId === 'Admin' ? 'X' : 'O'
   const canPlay = !winner && game.turn === myId
+  const c4Winner = getConnect4Winner(c4.board)
+  const canC4 = !c4Winner && c4.turn === myId
+  const myRps = rps.choices[myId]
+  const partnerId = myId === 'Admin' ? 'Penguin' : 'Admin'
+  const partnerRps = rps.choices[partnerId]
+  const memDone = memory.matched.length === memory.deck.length
   const prompt = WOULD_YOU_RATHER_PROMPTS[promptIdx % WOULD_YOU_RATHER_PROMPTS.length]
+  const nameOf = (id: 'Admin' | 'Penguin') => id === myId ? myName : partnerName
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Mini Games" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
@@ -347,39 +542,155 @@ export function MiniGamesModal({
           <h2><Gamepad2 size={17} className="inline-icon" /> Mini-Games &amp; Prompts</h2>
           <button className="close-button" aria-label="Close Mini Games" onClick={onClose}><X size={18} /></button>
         </div>
+        <div className="gallery-tabs">
+          <button type="button" className={tab === 'ttt' ? 'active' : ''} onClick={() => setTab('ttt')}>TTT</button>
+          <button type="button" className={tab === 'c4' ? 'active' : ''} onClick={() => setTab('c4')}>Connect 4</button>
+          <button type="button" className={tab === 'rps' ? 'active' : ''} onClick={() => setTab('rps')}>RPS</button>
+          <button type="button" className={tab === 'memory' ? 'active' : ''} onClick={() => setTab('memory')}>Memory</button>
+          <button type="button" className={tab === 'prompts' ? 'active' : ''} onClick={() => setTab('prompts')}>Prompts</button>
+        </div>
+
         <div className="settings-content">
-          <div className="game-scoreboard">
-            <span><strong>{myId === 'Admin' ? myName : partnerName} (X):</strong> {game.scores.Admin}</span>
-            <span><strong>{myId === 'Penguin' ? myName : partnerName} (O):</strong> {game.scores.Penguin}</span>
-          </div>
-          <p className="profile-storage-note">
-            {winner === 'draw' ? "It's a draw!" : winner ? `${winner === myMark ? myName : partnerName} wins!` : canPlay ? `Your turn (${myMark})` : `Waiting for ${partnerName}…`}
-          </p>
-          <div className="ttt-grid">
-            {game.board.map((cell, i) => (
-              <button
-                key={i}
-                type="button"
-                className={`ttt-cell${cell ? ` filled ${cell}` : ''}`}
-                disabled={!canPlay || Boolean(cell)}
-                onClick={() => onMove(i)}
-              >
-                {cell}
-              </button>
-            ))}
-          </div>
-          <button type="button" className="secondary-button" onClick={onReset}><RefreshCw size={14} /> New round</button>
+          {tab === 'ttt' && (
+            <>
+              <div className="game-scoreboard">
+                <span><strong>{nameOf('Admin')} (X):</strong> {allScores.ttt.Admin}</span>
+                <span><strong>{nameOf('Penguin')} (O):</strong> {allScores.ttt.Penguin}</span>
+              </div>
+              <p className="profile-storage-note">
+                {winner === 'draw' ? "It's a draw!" : winner ? `${winner === myMark ? myName : partnerName} wins!` : canPlay ? `Your turn (${myMark})` : `Waiting for ${partnerName}…`}
+              </p>
+              <div className="ttt-grid">
+                {game.board.map((cell, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    className={`ttt-cell${cell ? ` filled ${cell}` : ''}`}
+                    disabled={!canPlay || Boolean(cell)}
+                    onClick={() => onMove(i)}
+                  >
+                    {cell}
+                  </button>
+                ))}
+              </div>
+              <button type="button" className="secondary-button" onClick={onReset}><RefreshCw size={14} /> New round</button>
+            </>
+          )}
 
-          <div className="profile-divider" />
+          {tab === 'c4' && (
+            <>
+              <div className="game-scoreboard">
+                <span><strong>{nameOf('Admin')} (🔴):</strong> {allScores.c4.Admin}</span>
+                <span><strong>{nameOf('Penguin')} (🟡):</strong> {allScores.c4.Penguin}</span>
+              </div>
+              <p className="profile-storage-note">
+                {c4Winner === 'draw' ? "It's a draw!" : c4Winner ? `${nameOf(c4Winner === 'R' ? 'Admin' : 'Penguin')} wins!` : canC4 ? 'Tap a column to drop' : `Waiting for ${partnerName}…`}
+              </p>
+              <div className="c4-grid">
+                {Array.from({ length: 6 }).map((_, r) =>
+                  Array.from({ length: 7 }).map((__, c) => {
+                    const val = c4.board[r * 7 + c]
+                    return (
+                      <button
+                        key={`${r}-${c}`}
+                        type="button"
+                        className={`c4-cell${val ? ` ${val}` : ''}`}
+                        disabled={!canC4 || Boolean(c4.board[c])}
+                        onClick={() => onC4Drop(c)}
+                        aria-label={`Column ${c + 1}`}
+                      />
+                    )
+                  }),
+                )}
+              </div>
+              <button type="button" className="secondary-button" onClick={onC4Reset}><RefreshCw size={14} /> New round</button>
+            </>
+          )}
 
-          <div className="prompt-card">
-            <label>Conversation Prompt</label>
-            <p>{prompt}</p>
-            <div className="prompt-actions">
-              <button type="button" className="secondary-button" onClick={onNextPrompt}><Shuffle size={14} /> Shuffle</button>
-              <button type="button" className="primary-button compact-button" onClick={() => { onSendPrompt(prompt); onClose() }}><Send size={14} /> Send to chat</button>
+          {tab === 'rps' && (
+            <>
+              <div className="game-scoreboard">
+                <span><strong>{nameOf('Admin')}:</strong> {allScores.rps.Admin}</span>
+                <span><strong>{nameOf('Penguin')}:</strong> {allScores.rps.Penguin}</span>
+              </div>
+              <p className="profile-storage-note">
+                {rps.roundWinner === 'draw'
+                  ? 'Tie! Both picked the same.'
+                  : rps.roundWinner
+                    ? `${nameOf(rps.roundWinner)} wins this round!`
+                    : myRps
+                      ? `You picked ${myRps}. Waiting for ${partnerName}…`
+                      : partnerRps
+                        ? `${partnerName} is ready! Make your pick.`
+                        : 'Pick one — hidden until both choose!'}
+              </p>
+              <div className="rps-row">
+                {([['rock', '🪨', 'Rock'], ['paper', '📄', 'Paper'], ['scissors', '✂️', 'Scissors']] as const).map(([key, icon, lbl]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`rps-btn${myRps === key ? ' active' : ''}`}
+                    disabled={Boolean(rps.roundWinner)}
+                    onClick={() => onRpsPick(key)}
+                  >
+                    <span>{icon}</span>
+                    <small>{lbl}</small>
+                  </button>
+                ))}
+              </div>
+              {rps.roundWinner && (
+                <div className="game-scoreboard">
+                  <span>{nameOf('Admin')}: {rps.choices.Admin || '—'}</span>
+                  <span>{nameOf('Penguin')}: {rps.choices.Penguin || '—'}</span>
+                </div>
+              )}
+              <button type="button" className="secondary-button" onClick={onRpsReset}><RefreshCw size={14} /> Next round</button>
+            </>
+          )}
+
+          {tab === 'memory' && (
+            <>
+              <div className="game-scoreboard">
+                <span><strong>{nameOf('Admin')}:</strong> {memory.pairs.Admin} (W: {allScores.memory.Admin})</span>
+                <span><strong>{nameOf('Penguin')}:</strong> {memory.pairs.Penguin} (W: {allScores.memory.Penguin})</span>
+              </div>
+              <p className="profile-storage-note">
+                {memDone
+                  ? memory.pairs.Admin === memory.pairs.Penguin
+                    ? "It's a tie!"
+                    : `${nameOf(memory.pairs.Admin > memory.pairs.Penguin ? 'Admin' : 'Penguin')} wins!`
+                  : memory.turn === myId ? 'Your turn — flip two cards' : `Waiting for ${partnerName}…`}
+              </p>
+              <div className="memory-grid">
+                {memory.deck.map((emoji, i) => {
+                  const revealed = memory.flipped.includes(i) || memory.matched.includes(i)
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      className={`memory-card-btn${revealed ? ' revealed' : ''}${memory.matched.includes(i) ? ' matched' : ''}`}
+                      disabled={memory.turn !== myId || revealed || memory.flipped.length >= 2}
+                      onClick={() => onMemoryFlip(i)}
+                    >
+                      {revealed ? emoji : '?'}
+                    </button>
+                  )
+                })}
+              </div>
+              <button type="button" className="secondary-button" onClick={onMemoryReset}><RefreshCw size={14} /> Shuffle new board</button>
+            </>
+          )}
+
+          {tab === 'prompts' && (
+            <div className="prompt-card">
+              <label>Conversation Prompt</label>
+              <p>{prompt}</p>
+              <div className="prompt-actions">
+                <button type="button" className="secondary-button" onClick={onNextPrompt}><Shuffle size={14} /> Shuffle</button>
+                <button type="button" className="primary-button compact-button" onClick={() => { onSendPrompt(prompt); onClose() }}><Send size={14} /> Send to chat</button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

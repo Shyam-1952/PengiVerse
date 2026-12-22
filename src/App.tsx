@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Bell, BellOff, Brush, CalendarHeart, CheckCheck, Clock, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Bell, BellOff, Brush, CalendarHeart, CheckCheck, Clock, Copy, CornerUpLeft, Download, FileIcon, FileUp, FolderArchive, FolderUp, Gamepad2, History, Images, Lock, LockKeyhole, LogOut, Maximize2, MessageSquare, Mic, MicOff, Moon, MoreVertical, Paperclip, Pencil, Phone, PhoneOff, PictureInPicture2, Pin, Plus, ScreenShare, Search, Settings2, SmilePlus, Sparkles, Star, Sun, SwitchCamera, Trash2, Tv, Upload, UserCog, Video, VideoOff, Volume2, VolumeX, Wifi, X } from 'lucide-react'
 import {
   ACCENT_PRESETS,
   DISAPPEARING_OPTIONS,
@@ -7,47 +7,67 @@ import {
   RINGTONE_OPTIONS,
   WALLPAPER_PRESETS,
   applyThemePreferences,
+  blobToDataUrl,
+  compressImageToBlob,
+  dataUrlToBlob,
   deriveVaultPassphraseKey,
   formatDisappearingLabel,
   hashPin,
   isExpiredMessage,
+  loadAudioPrefs,
+  loadCustomWallpaper,
   loadFavorites,
   loadLocalPreferences,
   loadLockSettings,
   loadRingtoneStyle,
+  loadStickers,
   loadVaultPassphrase,
   notifyUser,
   requestNotificationPermission,
+  saveAudioPrefs,
+  saveCustomWallpaper,
   saveFavorites,
   saveLocalPreferences,
   saveLockSettings,
   saveRingtoneStyle,
+  saveStickers,
   saveVaultPassphrase,
   startRingtone,
   subscribeWebPush,
   type AccentId,
+  type AudioPrefs,
   type LockSettings,
   type PinnedMessageRef,
   type ReactionMap,
   type ReplyRef,
   type RingtoneStyle,
+  type StickerItem,
+  type UserMood,
   type UserPreferences,
   type WallpaperId,
 } from './enhancements'
 import { CallChatDrawer, LockOverlay, MediaGalleryDrawer, type DriveQuota } from './Overlays'
-import { SpaceDrawer, type SharedSpace } from './SpaceDrawer'
+import { DEFAULT_GAME_SCORES, SpaceDrawer, type AllGameScores, type MemorySummary, type SharedSpace, type StarredSummary } from './SpaceDrawer'
 import {
   DoodlePadModal,
   LinkPreviewCard,
   MiniGamesModal,
   WOULD_YOU_RATHER_PROMPTS,
   WatchTogetherModal,
+  createShuffledMemoryDeck,
   dateLabelFor,
   extractFirstUrl,
+  getConnect4Winner,
+  getRpsWinner,
   getWinner,
+  type Connect4State,
   type GameState,
+  type MemoryGameState,
+  type RpsChoice,
+  type RpsState,
   type WatchSyncState,
 } from './FunSuite'
+import { FormattedText, LightboxModal, MoodPickerModal, MultiSendModal, type LightboxItem } from './RichFeatures'
 import {
   FILE_CHUNK_SIZE,
   MEDIA_DB_MAX_BYTES,
@@ -101,7 +121,7 @@ type Message = {
   iv?: string
   localCipher?: string
   localIv?: string
-  status?: 'sending' | 'delivered' | 'read' | 'failed'
+  status?: 'pending' | 'sending' | 'delivered' | 'read' | 'failed'
   readAt?: number
   fileMeta?: FileMeta
   transferProgress?: number
@@ -111,6 +131,7 @@ type Message = {
   reactions?: ReactionMap
   editedAt?: number
   deleted?: boolean
+  starred?: boolean
   expiresAt?: number
 }
 
@@ -341,8 +362,26 @@ function App() {
   const [showGallery, setShowGallery] = useState(false)
   const [driveQuota, setDriveQuota] = useState<DriveQuota | null>(null)
   const [showSpace, setShowSpace] = useState(false)
-  const [space, setSpace] = useState<SharedSpace>({ notes: '', dates: [] })
+  const [space, setSpace] = useState<SharedSpace>({ notes: '', dates: [], scores: DEFAULT_GAME_SCORES })
   const [spaceSaving, setSpaceSaving] = useState(false)
+  const [moods, setMoods] = useState<Record<AccountId, UserMood>>({
+    Admin: { emoji: '🟢', label: 'Available' },
+    Penguin: { emoji: '🟢', label: 'Available' },
+  })
+  const [showMoodPicker, setShowMoodPicker] = useState(false)
+  const [stickers, setStickers] = useState<StickerItem[]>(loadStickers)
+  const [customWallpaper, setCustomWallpaper] = useState<string>(loadCustomWallpaper)
+  const [audioPrefs, setAudioPrefs] = useState<AudioPrefs>(loadAudioPrefs)
+  const [pendingFiles, setPendingFiles] = useState<File[]>([])
+  const [compressImages, setCompressImages] = useState(true)
+  const [multiCaption, setMultiCaption] = useState('')
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
+  const [wsReconnecting, setWsReconnecting] = useState(false)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [c4State, setC4State] = useState<Connect4State>({ board: Array(42).fill(''), turn: 'Admin' })
+  const [rpsState, setRpsState] = useState<RpsState>({ choices: { Admin: '', Penguin: '' }, roundWinner: null })
+  const [memoryState, setMemoryState] = useState<MemoryGameState>(() => ({ deck: createShuffledMemoryDeck(), flipped: [], matched: [], turn: 'Admin', pairs: { Admin: 0, Penguin: 0 } }))
+  const pendingOutboxRef = useRef<{ id: string; text: string; sentAt: number; replyTo?: ReplyRef; expiresAt?: number; time: string }[]>([])
   const [pinnedMessage, setPinnedMessage] = useState<PinnedMessageRef | null>(null)
   const [renderWakeState, setRenderWakeState] = useState<'idle' | 'waking' | 'ready'>('idle')
   const [visibleLimit, setVisibleLimit] = useState(50)
@@ -356,7 +395,7 @@ function App() {
   const [ringtoneStyle, setRingtoneStyle] = useState<RingtoneStyle>(loadRingtoneStyle)
   const [favorites, setFavorites] = useState<string[]>(loadFavorites)
   const [favInput, setFavInput] = useState('')
-  const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav'>('emoji')
+  const [emojiTab, setEmojiTab] = useState<'emoji' | 'fav' | 'sticker'>('emoji')
   const [showWatch, setShowWatch] = useState(false)
   const [watchState, setWatchState] = useState<WatchSyncState>({ url: '', playing: false, time: 0, seq: 0 })
   const [showDoodle, setShowDoodle] = useState(false)
@@ -642,6 +681,9 @@ function App() {
         setShowWatch(false)
         setShowDoodle(false)
         setShowGames(false)
+        setShowMoodPicker(false)
+        setLightboxIndex(null)
+        setPendingFiles([])
       }
     }
     window.addEventListener('keydown', onKey)
@@ -865,6 +907,7 @@ function App() {
                 ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
                 ...(rec.reactions ? { reactions: rec.reactions } : {}),
                 ...(rec.deleted ? { deleted: true } : {}),
+                ...(rec.starred ? { starred: true } : {}),
                 ...(rec.expiresAt ? { expiresAt: rec.expiresAt } : {}),
               }
               hydrated.push(msg)
@@ -909,6 +952,7 @@ function App() {
                 ...(rec.replyTo ? { replyTo: rec.replyTo } : {}),
                 ...(rec.reactions ? { reactions: rec.reactions } : {}),
                 ...(rec.editedAt ? { editedAt: rec.editedAt } : {}),
+                ...(rec.starred ? { starred: true } : {}),
                 ...(rec.expiresAt ? { expiresAt: rec.expiresAt } : {}),
               }
               hydrated.push(msg)
@@ -945,6 +989,48 @@ function App() {
       }
     }
 
+    let reconnectAttempt = 0
+    let pingTimer: number | null = null
+
+    const extractMoods = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return
+      const r = raw as Record<string, { mood?: UserMood }>
+      setMoods(prev => ({
+        Admin: r.Admin?.mood?.label ? r.Admin.mood : prev.Admin,
+        Penguin: r.Penguin?.mood?.label ? r.Penguin.mood : prev.Penguin,
+      }))
+    }
+
+    const flushOfflineOutbox = async (ws: WebSocket) => {
+      if (ws.readyState !== WebSocket.OPEN || pendingOutboxRef.current.length === 0) return
+      const usePassphrase = Boolean(vaultPassphraseKeyRef.current)
+      const useVault = !usePassphrase && driveEnabledRef.current && Boolean(storageKeyRef.current)
+      const key = usePassphrase ? vaultPassphraseKeyRef.current : useVault ? storageKeyRef.current : keyRef.current
+      if (!key) return
+      const activeEncScheme = usePassphrase ? 'passphrase' : useVault ? 'vault' : 'ecdh'
+      const queue = [...pendingOutboxRef.current]
+      pendingOutboxRef.current = []
+      for (const item of queue) {
+        try {
+          const payload = await encryptText(item.text, key)
+          ws.send(JSON.stringify({
+            type: 'message',
+            id: item.id,
+            to: partnerName,
+            payload,
+            encScheme: activeEncScheme,
+            time: item.time,
+            sentAt: item.sentAt,
+            ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+            ...(item.expiresAt ? { expiresAt: item.expiresAt } : {}),
+          }))
+          setMessages(current => current.map(m => m.id === item.id ? { ...m, status: 'sending', cipher: payload.cipher, iv: payload.iv } : m))
+        } catch {
+          pendingOutboxRef.current.push(item)
+        }
+      }
+    }
+
     const connect = async () => {
       if (disposed) return
       const url = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
@@ -955,7 +1041,15 @@ function App() {
 
       currentSocket.onopen = async () => {
         if (disposed || signalingRef.current !== currentSocket) return
+        reconnectAttempt = 0
+        setWsReconnecting(false)
         setConnectionStatus('Registering…')
+        if (pingTimer) window.clearInterval(pingTimer)
+        pingTimer = window.setInterval(() => {
+          if (currentSocket.readyState === WebSocket.OPEN) {
+            currentSocket.send(JSON.stringify({ type: 'ping' }))
+          }
+        }, 25000)
         if (passwordRef.current) {
           currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current }))
         } else if (sessionTokenRef.current) {
@@ -988,6 +1082,7 @@ function App() {
             : ACCOUNTS[canonicalUser].role
           const serverProfiles = extractProfileNames(message.profiles)
           if (serverProfiles) setProfiles(serverProfiles)
+          extractMoods(message.profiles)
           if (message.preferences && typeof message.preferences === 'object') {
             setPreferences(current => ({
               accent: ACCENT_PRESETS.some(p => p.id === message.preferences.accent) ? message.preferences.accent : current.accent,
@@ -1001,7 +1096,11 @@ function App() {
             setPinnedMessage(message.settings.pinnedMessage || null)
           }
           if (message.space && typeof message.space === 'object') {
-            setSpace({ notes: String(message.space.notes || ''), dates: Array.isArray(message.space.dates) ? message.space.dates : [] })
+            setSpace({
+              notes: String(message.space.notes || ''),
+              dates: Array.isArray(message.space.dates) ? message.space.dates : [],
+              scores: message.space.scores || DEFAULT_GAME_SCORES,
+            })
           }
           if (message.profilePersistence === 'drive' || message.profilePersistence === 'session') {
             setProfilePersistence(message.profilePersistence)
@@ -1034,10 +1133,23 @@ function App() {
           }
           setPassword('')
           await sendKeyExchange(socket, true)
+          flushOfflineOutbox(currentSocket).catch(() => undefined)
         }
+        if (message.type === 'pong') return
         if (message.type === 'profile_updated') {
           const serverProfiles = extractProfileNames(message.profiles)
           if (serverProfiles) setProfiles(serverProfiles)
+          extractMoods(message.profiles)
+        }
+        if (message.type === 'message_star' && message.id) {
+          const starred = Boolean(message.starred)
+          setMessages(current => current.map(item => {
+            if (item.id !== message.id) return item
+            const updated = { ...item, starred }
+            saveMessage({ ...updated, text: updated.fileMeta ? updated.text : (updated.localCipher ? 'Encrypted message' : updated.text) }).catch(() => undefined)
+            return updated
+          }))
+          return
         }
         if (message.type === 'settings_updated') {
           if (typeof message.settings?.disappearingMs === 'number') setDisappearingMs(message.settings.disappearingMs)
@@ -1046,7 +1158,11 @@ function App() {
           }
         }
         if (message.type === 'space_updated' && message.space) {
-          setSpace({ notes: String(message.space.notes || ''), dates: Array.isArray(message.space.dates) ? message.space.dates : [] })
+          setSpace({
+            notes: String(message.space.notes || ''),
+            dates: Array.isArray(message.space.dates) ? message.space.dates : [],
+            scores: message.space.scores || DEFAULT_GAME_SCORES,
+          })
         }
         if (message.type === 'watch_sync') {
           setWatchState(prev => ({
@@ -1073,6 +1189,19 @@ function App() {
             }))
           } else if (message.action === 'prompt' && typeof message.promptIdx === 'number') {
             setPromptIdx(message.promptIdx)
+          } else if (message.action === 'c4' && Array.isArray(message.board)) {
+            setC4State({ board: message.board, turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin' })
+          } else if (message.action === 'c4_reset') {
+            setC4State({ board: Array(42).fill(''), turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin' })
+          } else if (message.action === 'rps' && message.choices) {
+            const c = message.choices as { Admin: RpsChoice; Penguin: RpsChoice }
+            setRpsState({ choices: c, roundWinner: getRpsWinner(c.Admin, c.Penguin) })
+          } else if (message.action === 'rps_reset') {
+            setRpsState({ choices: { Admin: '', Penguin: '' }, roundWinner: null })
+          } else if (message.action === 'memory' && message.memory) {
+            setMemoryState(message.memory)
+          } else if (message.action === 'memory_reset' && message.memory) {
+            setMemoryState(message.memory)
           }
           return
         }
@@ -1325,6 +1454,7 @@ function App() {
                   await processIncomingMessage(queuedMessage, false)
                 }
               }
+              flushOfflineOutbox(currentSocket).catch(() => undefined)
             }
             if (message.requestReply !== false) {
               await sendKeyExchange(socket, false)
@@ -1381,15 +1511,32 @@ function App() {
         if (message.type === 'call_reject') {
           endCallRef.current(false, 'Call declined')
         }
+        if (message.type === 'call_upgrade' && peerRef.current && message.offer) {
+          try {
+            const peer = peerRef.current
+            if (message.mode === 'video') setCallMode('video')
+            await peer.setRemoteDescription(new RTCSessionDescription(message.offer))
+            const answer = await peer.createAnswer()
+            await peer.setLocalDescription(answer)
+            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, answer: { type: answer.type, sdp: answer.sdp } }))
+          } catch {
+            setCallStatus('Could not switch call mode')
+          }
+          return
+        }
         if (message.type === 'call_end') {
           endCallRef.current(false, 'Call ended')
         }
       }
 
       currentSocket.onclose = () => {
+        if (pingTimer) { window.clearInterval(pingTimer); pingTimer = null }
         if (disposed || signalingRef.current !== currentSocket) return
+        setWsReconnecting(true)
         setConnectionStatus('Reconnecting…')
-        reconnectTimer = window.setTimeout(connect, 1500)
+        const delay = Math.min(15000, 1000 * Math.pow(2, reconnectAttempt))
+        reconnectAttempt += 1
+        reconnectTimer = window.setTimeout(connect, delay)
       }
       currentSocket.onerror = () => {
         if (disposed || signalingRef.current !== currentSocket) return
@@ -1397,9 +1544,21 @@ function App() {
       }
     }
 
+    const onOnlineRetry = () => {
+      if (disposed) return
+      if (!signalingRef.current || signalingRef.current.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer) window.clearTimeout(reconnectTimer)
+        reconnectAttempt = 0
+        connect()
+      }
+    }
+    window.addEventListener('online', onOnlineRetry)
+
     connect()
     return () => {
       disposed = true
+      window.removeEventListener('online', onOnlineRetry)
+      if (pingTimer) window.clearInterval(pingTimer)
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
       const activeSocket = socket
       if (signalingRef.current === activeSocket) signalingRef.current = null
@@ -1617,12 +1776,36 @@ function App() {
     const useVault = !usePassphrase && driveEnabledRef.current && Boolean(storageKeyRef.current)
     const key = usePassphrase ? vaultPassphraseKeyRef.current : useVault ? storageKeyRef.current : keyRef.current
     const activeEncScheme = usePassphrase ? 'passphrase' : useVault ? 'vault' : 'ecdh'
-    if (!key) {
-      setDeliveryError('Waiting for secure session key. Make sure both users are online.')
-      return
-    }
-    if (signalingRef.current?.readyState !== WebSocket.OPEN) {
-      setDeliveryError('Signaling server is disconnected.')
+    if (!key || signalingRef.current?.readyState !== WebSocket.OPEN) {
+      if (editingMessageId) {
+        setDeliveryError('Reconnect to edit this message.')
+        return
+      }
+      // Queue into offline outbox so it sends automatically when reconnected
+      const sentAt = Date.now()
+      const ttl = disappearingMsRef.current
+      const expiresAt = ttl > 0 ? sentAt + ttl : undefined
+      const currentReply = replyTarget ?? undefined
+      const id = crypto.randomUUID()
+      const time = new Date(sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const pendingMsg: Message = {
+        id,
+        sender: user.username,
+        senderId: user.username,
+        text,
+        time,
+        sentAt,
+        encrypted: false,
+        status: 'pending',
+        ...(currentReply ? { replyTo: currentReply } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
+      }
+      pendingOutboxRef.current.push({ id, text, sentAt, time, replyTo: currentReply, expiresAt })
+      setMessages(current => [...current, pendingMsg])
+      saveMessage(pendingMsg).catch(() => undefined)
+      setReplyTarget(null)
+      setDraft('')
+      setDeliveryError('Offline — queued and will send automatically when reconnected.')
       return
     }
     if (editingMessageId) {
@@ -1873,6 +2056,104 @@ function App() {
     }
   }
 
+  const toggleStarMessage = (message: Message) => {
+    if (!user || message.deleted) return
+    const starred = !message.starred
+    setMessages(current => current.map(item => {
+      if (item.id !== message.id) return item
+      const updated = { ...item, starred }
+      saveMessage({ ...updated, text: updated.fileMeta ? updated.text : (updated.localCipher ? 'Encrypted message' : updated.text) }).catch(() => undefined)
+      return updated
+    }))
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'message_star', to: partnerOfUser(user.username), id: message.id, starred }))
+    }
+  }
+
+  const copyMessageText = async (message: Message) => {
+    if (message.deleted || !message.text) return
+    try {
+      await navigator.clipboard.writeText(message.text)
+      setCopiedId(message.id)
+      window.setTimeout(() => setCopiedId(curr => curr === message.id ? null : curr), 1200)
+    } catch { /* clipboard unavailable */ }
+  }
+
+  const saveMood = (nextMood: UserMood) => {
+    if (!user) return
+    setMoods(prev => ({ ...prev, [user.username]: nextMood }))
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'mood_update', mood: nextMood }))
+    }
+  }
+
+  const saveBlobAsSticker = async (blob: Blob, name = 'Sticker') => {
+    try {
+      const compressed = await compressImageToBlob(blob, { maxDim: 220, quality: 0.78, mimeType: 'image/webp' })
+      const dataUrl = await blobToDataUrl(compressed)
+      const next: StickerItem[] = [{ id: crypto.randomUUID(), name, dataUrl, createdAt: Date.now() }, ...stickers].slice(0, 24)
+      setStickers(next)
+      saveStickers(next)
+      setDeliveryError('')
+      setProfileSuccess('Saved as reusable sticker!')
+    } catch {
+      setDeliveryError('Could not save sticker.')
+    }
+  }
+
+  const handleCustomWallpaperUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    try {
+      const compressed = await compressImageToBlob(file, { maxDim: 1280, quality: 0.72, mimeType: 'image/jpeg' })
+      const dataUrl = await blobToDataUrl(compressed)
+      setCustomWallpaper(dataUrl)
+      saveCustomWallpaper(dataUrl)
+      updatePreference({ wallpaper: 'custom' })
+      setProfileSuccess('Custom wallpaper applied.')
+    } catch {
+      setProfileError('Could not load wallpaper image.')
+    }
+  }
+
+  const clearCustomWallpaper = () => {
+    setCustomWallpaper('')
+    saveCustomWallpaper('')
+    updatePreference({ wallpaper: 'aurora' })
+    setProfileSuccess('Custom wallpaper cleared.')
+  }
+
+  const updateAudioPref = async (patch: Partial<AudioPrefs>) => {
+    const next = { ...audioPrefs, ...patch }
+    setAudioPrefs(next)
+    saveAudioPrefs(next)
+    if (streamRef.current && (patch.echoCancellation !== undefined || patch.noiseSuppression !== undefined)) {
+      for (const track of streamRef.current.getAudioTracks()) {
+        try {
+          await track.applyConstraints({
+            echoCancellation: next.echoCancellation,
+            noiseSuppression: next.noiseSuppression,
+          })
+        } catch { /* unsupported constraint */ }
+      }
+    }
+  }
+
+  const bumpGameScore = (gameKey: keyof AllGameScores, winnerId: AccountId) => {
+    const cur = space.scores || DEFAULT_GAME_SCORES
+    const nextScores: AllGameScores = {
+      ...cur,
+      [gameKey]: {
+        ...cur[gameKey],
+        [winnerId]: (cur[gameKey]?.[winnerId] || 0) + 1,
+      },
+    }
+    const nextSpace: SharedSpace = { ...space, scores: nextScores }
+    setSpace(nextSpace)
+    saveSharedSpace(nextSpace).catch(() => undefined)
+  }
+
   const handleGameMove = (index: number) => {
     if (!user) return
     const winner = getWinner(gameState.board)
@@ -1882,13 +2163,118 @@ function App() {
     nextBoard[index] = mark
     const nextWinner = getWinner(nextBoard)
     const nextScores = { ...gameState.scores }
-    if (nextWinner === 'X') nextScores.Admin += 1
-    if (nextWinner === 'O') nextScores.Penguin += 1
+    if (nextWinner === 'X') {
+      nextScores.Admin += 1
+      bumpGameScore('ttt', 'Admin')
+    }
+    if (nextWinner === 'O') {
+      nextScores.Penguin += 1
+      bumpGameScore('ttt', 'Penguin')
+    }
     const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
     const next: GameState = { board: nextBoard, turn: nextTurn, scores: nextScores }
     setGameState(next)
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'move', ...next }))
+    }
+  }
+
+  const handleC4Drop = (col: number) => {
+    if (!user) return
+    if (getConnect4Winner(c4State.board) || c4State.turn !== user.username) return
+    let targetRow = -1
+    for (let r = 5; r >= 0; r -= 1) {
+      if (!c4State.board[r * 7 + col]) { targetRow = r; break }
+    }
+    if (targetRow === -1) return
+    const nextBoard = [...c4State.board]
+    nextBoard[targetRow * 7 + col] = user.username === 'Admin' ? 'R' : 'Y'
+    const w = getConnect4Winner(nextBoard)
+    if (w === 'R') bumpGameScore('c4', 'Admin')
+    if (w === 'Y') bumpGameScore('c4', 'Penguin')
+    const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
+    setC4State({ board: nextBoard, turn: nextTurn })
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'c4', board: nextBoard, turn: nextTurn }))
+    }
+  }
+
+  const handleC4Reset = () => {
+    if (!user) return
+    const nextTurn: AccountId = c4State.turn === 'Admin' ? 'Penguin' : 'Admin'
+    setC4State({ board: Array(42).fill(''), turn: nextTurn })
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'c4_reset', turn: nextTurn }))
+    }
+  }
+
+  const handleRpsPick = (choice: Exclude<RpsChoice, ''>) => {
+    if (!user || rpsState.roundWinner) return
+    const nextChoices = { ...rpsState.choices, [user.username]: choice }
+    const rw = getRpsWinner(nextChoices.Admin, nextChoices.Penguin)
+    if (rw === 'Admin' || rw === 'Penguin') bumpGameScore('rps', rw)
+    setRpsState({ choices: nextChoices, roundWinner: rw })
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'rps', choices: nextChoices }))
+    }
+  }
+
+  const handleRpsReset = () => {
+    if (!user) return
+    setRpsState({ choices: { Admin: '', Penguin: '' }, roundWinner: null })
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'rps_reset' }))
+    }
+  }
+
+  const handleMemoryFlip = (index: number) => {
+    if (!user || memoryState.turn !== user.username || memoryState.flipped.length >= 2) return
+    if (memoryState.flipped.includes(index) || memoryState.matched.includes(index)) return
+    const nextFlipped = [...memoryState.flipped, index]
+    if (nextFlipped.length === 1) {
+      const next: MemoryGameState = { ...memoryState, flipped: nextFlipped }
+      setMemoryState(next)
+      if (signalingRef.current?.readyState === WebSocket.OPEN) {
+        signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory', memory: next }))
+      }
+      return
+    }
+    const [a, b] = nextFlipped
+    if (memoryState.deck[a] === memoryState.deck[b]) {
+      const nextMatched = [...memoryState.matched, a, b]
+      const nextPairs = { ...memoryState.pairs, [user.username]: memoryState.pairs[user.username] + 1 }
+      if (nextMatched.length === memoryState.deck.length) {
+        if (nextPairs.Admin > nextPairs.Penguin) bumpGameScore('memory', 'Admin')
+        else if (nextPairs.Penguin > nextPairs.Admin) bumpGameScore('memory', 'Penguin')
+      }
+      const next: MemoryGameState = { ...memoryState, flipped: [], matched: nextMatched, pairs: nextPairs }
+      setMemoryState(next)
+      if (signalingRef.current?.readyState === WebSocket.OPEN) {
+        signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory', memory: next }))
+      }
+    } else {
+      const showing: MemoryGameState = { ...memoryState, flipped: nextFlipped }
+      setMemoryState(showing)
+      if (signalingRef.current?.readyState === WebSocket.OPEN) {
+        signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory', memory: showing }))
+      }
+      window.setTimeout(() => {
+        const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
+        const resetFlip: MemoryGameState = { ...showing, flipped: [], turn: nextTurn }
+        setMemoryState(resetFlip)
+        if (signalingRef.current?.readyState === WebSocket.OPEN) {
+          signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory', memory: resetFlip }))
+        }
+      }, 900)
+    }
+  }
+
+  const handleMemoryReset = () => {
+    if (!user) return
+    const next: MemoryGameState = { deck: createShuffledMemoryDeck(), flipped: [], matched: [], turn: 'Admin', pairs: { Admin: 0, Penguin: 0 } }
+    setMemoryState(next)
+    if (signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory_reset', memory: next }))
     }
   }
 
@@ -2298,11 +2684,43 @@ function App() {
     }
   }
 
+  const handleSendPendingFiles = async () => {
+    const queue = [...pendingFiles]
+    const cap = multiCaption.trim()
+    setPendingFiles([])
+    setMultiCaption('')
+    for (const file of queue) {
+      let toSend: Blob = file
+      let name = file.name
+      let mimeType = file.type || 'application/octet-stream'
+      if (compressImages && file.type.startsWith('image/') && !file.type.includes('gif')) {
+        try {
+          toSend = await compressImageToBlob(file, { maxDim: 1600, quality: 0.78, mimeType: 'image/jpeg' })
+          if (toSend !== file) {
+            mimeType = 'image/jpeg'
+            name = file.name.replace(/\.[^.]+$/, '') + '.jpg'
+          }
+        } catch { /* fallback to original */ }
+      }
+      await sendBlobTransfer(toSend, { name, mimeType })
+    }
+    if (cap) {
+      setDraft(cap)
+      window.setTimeout(() => {
+        const sendBtn = document.querySelector<HTMLButtonElement>('button.send-button')
+        sendBtn?.click()
+      }, 60)
+    }
+  }
+
   const handleFileInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? [])
     event.target.value = ''
     setShowMediaMenu(false)
-    if (selected.length) await sendFiles(selected)
+    if (selected.length) {
+      setMultiCaption('')
+      setPendingFiles(selected)
+    }
   }
 
   const handleFolderInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -2342,7 +2760,8 @@ function App() {
     if (hasFolder) {
       await sendFolder(files, folderName || 'folder')
     } else {
-      await sendFiles(files)
+      setMultiCaption('')
+      setPendingFiles(files)
     }
   }
 
@@ -2387,7 +2806,13 @@ function App() {
     setCallSeconds(0)
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: effectiveMode === 'video', audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: effectiveMode === 'video',
+        audio: {
+          echoCancellation: audioPrefs.echoCancellation,
+          noiseSuppression: audioPrefs.noiseSuppression,
+        },
+      })
       streamRef.current = stream
       stream.getAudioTracks().forEach(track => { track.enabled = micEnabled })
       stream.getVideoTracks().forEach(track => { track.enabled = cameraEnabled && effectiveMode === 'video' })
@@ -2565,6 +2990,33 @@ function App() {
   const toggleCamera = () => {
     streamRef.current?.getVideoTracks().forEach(track => { track.enabled = !cameraEnabled })
     setCameraEnabled(value => !value)
+  }
+
+  const upgradeCallToVideo = async () => {
+    const peer = peerRef.current
+    if (!peer || !user || callMode === 'video') return
+    try {
+      const cam = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+      const videoTrack = cam.getVideoTracks()[0]
+      if (!videoTrack) return
+      const existing = streamRef.current ?? new MediaStream()
+      existing.addTrack(videoTrack)
+      streamRef.current = existing
+      peer.addTrack(videoTrack, existing)
+      setLocalStream(new MediaStream(existing.getTracks()))
+      setCallMode('video')
+      setCameraEnabled(true)
+      const offer = await peer.createOffer()
+      await peer.setLocalDescription(offer)
+      signalingRef.current?.send(JSON.stringify({
+        type: 'call_upgrade',
+        to: partnerOfUser(user.username),
+        mode: 'video',
+        offer: { type: offer.type, sdp: offer.sdp },
+      }))
+    } catch {
+      setCallStatus('Could not enable camera for video upgrade')
+    }
   }
 
   const toggleScreenShare = async () => {
@@ -2782,6 +3234,56 @@ function App() {
     driveStored: m.driveStored,
   }))
 
+  const lightboxItems: LightboxItem[] = orderedMessages
+    .filter(m => m.fileMeta && !m.deleted && mediaUrls[m.id])
+    .map(m => {
+      const kind = inferPreviewKind(m.fileMeta!.mimeType, m.fileMeta!.name)
+      return kind === 'image' || kind === 'video'
+        ? {
+            id: m.id,
+            url: mediaUrls[m.id],
+            name: m.fileMeta!.name,
+            kind,
+            sender: profiles[m.sender] || m.sender,
+            time: m.time,
+          }
+        : null
+    })
+    .filter((x): x is LightboxItem => Boolean(x))
+
+  const starredSummaries: StarredSummary[] = orderedMessages
+    .filter(m => m.starred && !m.deleted)
+    .map(m => ({
+      id: m.id,
+      sender: m.sender,
+      text: m.fileMeta ? m.fileMeta.name : m.text,
+      time: m.time,
+      isMedia: Boolean(m.fileMeta),
+    }))
+
+  const memorySummaries: MemorySummary[] = orderedMessages
+    .filter(m => m.fileMeta && !m.deleted && mediaUrls[m.id])
+    .map(m => {
+      const kind = inferPreviewKind(m.fileMeta!.mimeType, m.fileMeta!.name)
+      return kind === 'image' || kind === 'video'
+        ? {
+            id: m.id,
+            name: m.fileMeta!.name,
+            url: mediaUrls[m.id],
+            kind,
+            sender: m.sender,
+            sentAt: m.sentAt ?? Date.now(),
+          }
+        : null
+    })
+    .filter((x): x is MemorySummary => Boolean(x))
+    .sort((a, b) => b.sentAt - a.sentAt)
+
+  const openLightboxForId = (id: string) => {
+    const idx = lightboxItems.findIndex(item => item.id === id)
+    if (idx >= 0) setLightboxIndex(idx)
+  }
+
   useEffect(() => {
     if (!user || isLocked || !shouldFollowMessages || document.visibilityState !== 'visible') return
     if (signalingRef.current?.readyState !== WebSocket.OPEN) return
@@ -2947,9 +3449,9 @@ function App() {
     <main className="app-shell">
       <aside className="sidebar">
         <div className="brand-mini"><div className="brand-mark small"><img src={`${import.meta.env.BASE_URL}pengiverse-192.png`} alt="PengiVerse" /></div><strong>Pengi<span>Verse</span></strong></div>
-        <div className="profile-card">
+        <div className="profile-card" onClick={() => setShowMoodPicker(true)} role="button" tabIndex={0} title="Set mood / status" onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') setShowMoodPicker(true) }} style={{ cursor: 'pointer' }}>
           <div className="avatar">{myInitial}</div>
-          <div><strong>{myDisplayName}</strong><p><span className="online-dot" /> Available</p></div>
+          <div><strong>{myDisplayName}</strong><p><span className="mood-inline">{moods[user.username]?.emoji || '🟢'} {moods[user.username]?.label || 'Available'}</span></p></div>
         </div>
         <div className="connection-card">
           <div className="connection-icon"><Phone size={18} /></div>
@@ -3002,7 +3504,11 @@ function App() {
               <strong>{partnerDisplayName}</strong>
               <p>
                 <span className="online-dot" />
-                {partnerTyping ? 'typing…' : disappearingMs > 0 ? `Secure · Disappears ${formatDisappearingLabel(disappearingMs)}` : 'Secure connection'}
+                {wsReconnecting
+                  ? 'Reconnecting…'
+                  : partnerTyping
+                    ? 'typing…'
+                    : `${moods[partner]?.emoji || '🟢'} ${moods[partner]?.label || 'Available'}${disappearingMs > 0 ? ` · ${formatDisappearingLabel(disappearingMs)}` : ''}`}
               </p>
             </div>
           </div>
@@ -3020,6 +3526,10 @@ function App() {
             <button className={`mobile-more-button${showMobileMenu ? ' active' : ''}`} aria-label="More options" title="More options" aria-expanded={showMobileMenu} onClick={() => setShowMobileMenu(v => !v)}><MoreVertical size={18} /></button>
           </div>
         </header>
+
+        {wsReconnecting && !callActive && (
+          <div className="reconnect-pill">Reconnecting to server… queued messages will send automatically</div>
+        )}
 
         {pinnedMessage && !callActive && (
           <div className="pinned-bar">
@@ -3079,7 +3589,7 @@ function App() {
               onPointerCancel={handlePipPointerUp}
               title="Drag to move preview"
             >
-              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline /> : <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>}
+              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? <video ref={localVideo} autoPlay muted playsInline className={audioPrefs.privacyBlur ? 'privacy-blur-video' : undefined} /> : <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>}
               <div className="local-name">{myDisplayName}</div>
             </div>
 
@@ -3097,6 +3607,7 @@ function App() {
 
             <div className="call-controls">
               <button aria-label={micEnabled ? 'Mute microphone' : 'Unmute microphone'} title={micEnabled ? 'Mute microphone' : 'Unmute microphone'} className={micEnabled ? '' : 'off'} onClick={toggleMic}>{micEnabled ? <Mic size={19} /> : <MicOff size={19} />}</button>
+              {callMode === 'audio' && <button aria-label="Switch to video call" title="Upgrade to video" onClick={upgradeCallToVideo}><Video size={19} /></button>}
               {callMode === 'video' && <button aria-label={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} title={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} className={cameraEnabled ? '' : 'off'} onClick={toggleCamera}>{cameraEnabled ? <Video size={19} /> : <VideoOff size={19} />}</button>}
               {callMode === 'video' && <button aria-label={screenSharing ? 'Stop screen sharing' : 'Share screen'} title={screenSharing ? 'Stop screen sharing' : 'Share screen'} className={screenSharing ? 'active' : ''} onClick={toggleScreenShare}><ScreenShare size={19} /></button>}
               <button aria-label="Toggle in-call chat" title="In-call chat" className={`pip-chat-btn${callChatOpen ? ' active' : ''}`} onClick={() => setCallChatOpen(v => !v)}>
@@ -3158,6 +3669,8 @@ function App() {
                       <div className="message-actions">
                         <button type="button" title="React" aria-label="Add reaction" onClick={() => setReactionPickerId(v => v === message.id ? null : message.id)}><SmilePlus size={13} /></button>
                         <button type="button" title="Reply" aria-label="Reply to message" onClick={() => { setEditingMessageId(null); setReplyTarget({ id: message.id, sender: message.sender, preview: fileMeta ? fileMeta.name : message.text.slice(0, 80), isMedia: Boolean(fileMeta) }) }}><CornerUpLeft size={13} /></button>
+                        <button type="button" title={message.starred ? 'Unstar' : 'Star'} aria-label="Star message" className={message.starred ? 'starred-active' : undefined} onClick={() => toggleStarMessage(message)}><Star size={13} fill={message.starred ? 'currentColor' : 'none'} /></button>
+                        {!fileMeta && <button type="button" title={copiedId === message.id ? 'Copied!' : 'Copy'} aria-label="Copy message" onClick={() => copyMessageText(message)}><Copy size={13} /></button>}
                         <button type="button" title={pinnedMessage?.id === message.id ? 'Unpin' : 'Pin'} aria-label="Pin message" onClick={() => togglePinMessage(message)}><Pin size={13} /></button>
                         {isMine && !fileMeta && <button type="button" title="Edit" aria-label="Edit message" onClick={() => startEditMessage(message)}><Pencil size={13} /></button>}
                         {isMine && <button type="button" title="Delete" aria-label="Delete message" onClick={() => deleteOwnMessage(message)}><Trash2 size={13} /></button>}
@@ -3184,12 +3697,12 @@ function App() {
                           {fileMeta ? (
                             <div className="media-bubble">
                               {mediaUrl && !isTransferring && previewKind === 'image' && (
-                                <a href={mediaUrl} download={fileMeta.name} title={`Download ${fileMeta.name}`}>
+                                <button type="button" className="media-preview-btn" onClick={() => openLightboxForId(message.id)} title="View full screen">
                                   <img className="media-image" src={mediaUrl} alt={fileMeta.name} />
-                                </a>
+                                </button>
                               )}
                               {mediaUrl && !isTransferring && previewKind === 'video' && (
-                                <video className="media-video" src={mediaUrl} controls playsInline />
+                                <video className="media-video" src={mediaUrl} controls playsInline onDoubleClick={() => openLightboxForId(message.id)} />
                               )}
                               {mediaUrl && !isTransferring && previewKind === 'audio' && (
                                 <audio className="media-audio" src={mediaUrl} controls />
@@ -3222,7 +3735,7 @@ function App() {
                             </div>
                           ) : (
                             <>
-                              {message.text}
+                              <FormattedText text={message.text} />
                               {firstUrl && <LinkPreviewCard url={firstUrl} />}
                             </>
                           )}
@@ -3250,8 +3763,14 @@ function App() {
                     {message.time}
                     {isMine && !message.deleted && (
                       <>
-                        <CheckCheck size={13} className={message.status === 'read' || message.readAt ? 'receipt-read' : ''} />
-                        <span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : (message.status === 'read' || message.readAt) ? 'Read' : 'Delivered'}</span>
+                        {message.status === 'pending' ? (
+                          <><Clock size={11} /> <span>Queued</span></>
+                        ) : (
+                          <>
+                            <CheckCheck size={13} className={message.status === 'read' || message.readAt ? 'receipt-read' : ''} />
+                            <span>{message.status === 'failed' ? 'Failed' : message.status === 'sending' ? 'Sending' : (message.status === 'read' || message.readAt) ? 'Read' : 'Delivered'}</span>
+                          </>
+                        )}
                       </>
                     )}
                   </div>
@@ -3292,9 +3811,10 @@ function App() {
         <footer className="composer">
           {showEmoji && (
             <div className="emoji-picker fav-picker">
-              <div className="emoji-tabs">
+              <div className="emoji-tabs three-tabs">
                 <button type="button" className={emojiTab === 'emoji' ? 'active' : ''} onClick={() => setEmojiTab('emoji')}>Emoji</button>
-                <button type="button" className={emojiTab === 'fav' ? 'active' : ''} onClick={() => setEmojiTab('fav')}>Favorites</button>
+                <button type="button" className={emojiTab === 'fav' ? 'active' : ''} onClick={() => setEmojiTab('fav')}>Saved</button>
+                <button type="button" className={emojiTab === 'sticker' ? 'active' : ''} onClick={() => setEmojiTab('sticker')}>Stickers</button>
               </div>
               {emojiTab === 'emoji' ? (
                 <div className="emoji-grid">
@@ -3302,7 +3822,7 @@ function App() {
                     <button key={emoji} type="button" onClick={() => { handleDraftChange(draft + emoji); setShowEmoji(false) }}>{emoji}</button>
                   ))}
                 </div>
-              ) : (
+              ) : emojiTab === 'fav' ? (
                 <div className="fav-list">
                   {favorites.map(fav => (
                     <div key={fav} className="fav-row">
@@ -3322,6 +3842,40 @@ function App() {
                     <input value={favInput} onChange={e => setFavInput(e.target.value)} placeholder="Save phrase…" maxLength={40} />
                     <button type="submit" aria-label="Save favorite"><Plus size={13} /></button>
                   </form>
+                </div>
+              ) : null}
+              {emojiTab === 'sticker' && (
+                <div className="sticker-picker-body">
+                  {stickers.length === 0 ? (
+                    <p className="empty-recordings">Draw a doodle or open any photo and tap <Sparkles size={11} className="inline-icon" /> to save it as a sticker.</p>
+                  ) : (
+                    <div className="sticker-grid">
+                      {stickers.map(st => (
+                        <div key={st.id} className="sticker-tile">
+                          <button
+                            type="button"
+                            className="sticker-send-btn"
+                            title={`Send ${st.name}`}
+                            onClick={async () => {
+                              setShowEmoji(false)
+                              const blob = dataUrlToBlob(st.dataUrl)
+                              await sendBlobTransfer(blob, { name: `sticker_${st.id.slice(0, 6)}.webp`, mimeType: blob.type || 'image/webp' })
+                            }}
+                          >
+                            <img src={st.dataUrl} alt={st.name} />
+                          </button>
+                          <button
+                            type="button"
+                            className="sticker-del-btn"
+                            aria-label="Delete sticker"
+                            onClick={() => { const next = stickers.filter(x => x.id !== st.id); setStickers(next); saveStickers(next) }}
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -3373,7 +3927,9 @@ function App() {
               <button type="button" onClick={() => { setShowMobileMenu(false); openProfileSettings() }}><UserCog size={19} /><span>Settings</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); setLockError(''); setIsLocked(true) }}><Lock size={19} /><span>Lock Chat</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); setTheme(theme === 'dark' ? 'light' : 'dark') }}>{theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}<span>{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span></button>
+              <button type="button" onClick={() => { setShowMobileMenu(false); setShowMoodPicker(true) }}><SmilePlus size={19} /><span>Mood: {moods[user.username]?.emoji || '🟢'}</span></button>
               <button type="button" onClick={() => { setShowMobileMenu(false); exportHistory() }}><Upload size={19} /><span>Export Chat</span></button>
+              <label className="mobile-menu-label"><History size={19} /><span>Import Chat</span><input type="file" accept="application/json" style={{ display: 'none' }} onChange={e => { setShowMobileMenu(false); importHistory(e) }} /></label>
               <button type="button" className="danger-item" onClick={() => { setShowMobileMenu(false); handleLogout() }}><LogOut size={19} /><span>Log Out</span></button>
             </div>
             {user.role === 'Administrator' && recordings.length > 0 && (
@@ -3495,6 +4051,15 @@ function App() {
                       <option key={wp.id} value={wp.id}>{wp.label}</option>
                     ))}
                   </select>
+                  <div className="pin-row">
+                    <label className="secondary-button" style={{ flex: 1, cursor: 'pointer' }}>
+                      <Upload size={14} /> Upload custom wallpaper
+                      <input type="file" accept="image/*" style={{ display: 'none' }} onChange={handleCustomWallpaperUpload} />
+                    </label>
+                    {customWallpaper && (
+                      <button type="button" className="secondary-button" onClick={clearCustomWallpaper}>Reset</button>
+                    )}
+                  </div>
                 </div>
                 <div className="setting-group">
                   <label htmlFor="pref-disappearing">Disappearing messages (shared)</label>
@@ -3618,6 +4183,7 @@ function App() {
       {showDoodle && (
         <DoodlePadModal
           onSend={sendDoodleBlob}
+          onSaveSticker={blob => saveBlobAsSticker(blob, 'Doodle sticker')}
           onClose={() => setShowDoodle(false)}
         />
       )}
@@ -3627,10 +4193,20 @@ function App() {
           myId={user.username}
           myName={myDisplayName}
           partnerName={partnerDisplayName}
+          allScores={space.scores || DEFAULT_GAME_SCORES}
           game={gameState}
+          c4={c4State}
+          rps={rpsState}
+          memory={memoryState}
           promptIdx={promptIdx}
           onMove={handleGameMove}
           onReset={handleGameReset}
+          onC4Drop={handleC4Drop}
+          onC4Reset={handleC4Reset}
+          onRpsPick={handleRpsPick}
+          onRpsReset={handleRpsReset}
+          onMemoryFlip={handleMemoryFlip}
+          onMemoryReset={handleMemoryReset}
           onNextPrompt={handleNextPrompt}
           onSendPrompt={sendPromptToChat}
           onClose={() => setShowGames(false)}
@@ -3642,8 +4218,55 @@ function App() {
           space={space}
           persisted={profilePersistence}
           saving={spaceSaving}
+          starredItems={starredSummaries}
+          memories={memorySummaries}
+          senderName={id => profiles[id] || id}
           onSave={saveSharedSpace}
+          onJumpToMessage={jumpToMessage}
+          onForwardStarred={txt => setDraft(txt)}
+          onUnstar={id => {
+            const target = messages.find(m => m.id === id)
+            if (target) toggleStarMessage(target)
+          }}
+          onOpenMemory={openLightboxForId}
           onClose={() => setShowSpace(false)}
+        />
+      )}
+
+      {showMoodPicker && (
+        <MoodPickerModal
+          current={moods[user.username] || { emoji: '🟢', label: 'Available' }}
+          onSave={saveMood}
+          onClose={() => setShowMoodPicker(false)}
+        />
+      )}
+
+      {pendingFiles.length > 0 && (
+        <MultiSendModal
+          files={pendingFiles}
+          compressImages={compressImages}
+          caption={multiCaption}
+          onToggleCompress={setCompressImages}
+          onCaptionChange={setMultiCaption}
+          onRemove={idx => setPendingFiles(prev => prev.filter((_, i) => i !== idx))}
+          onSend={handleSendPendingFiles}
+          onClose={() => { setPendingFiles([]); setMultiCaption('') }}
+        />
+      )}
+
+      {lightboxIndex !== null && lightboxItems.length > 0 && (
+        <LightboxModal
+          items={lightboxItems}
+          index={lightboxIndex}
+          onChangeIndex={setLightboxIndex}
+          onSaveSticker={async item => {
+            try {
+              const r = await fetch(item.url)
+              const b = await r.blob()
+              await saveBlobAsSticker(b, item.name)
+            } catch { /* ignore */ }
+          }}
+          onClose={() => setLightboxIndex(null)}
         />
       )}
 
@@ -3698,6 +4321,12 @@ function App() {
                 <option value="">Default speaker</option>
                 {speakerDevices.map(device => <option key={device.deviceId} value={device.deviceId}>{device.label}</option>)}
               </select>
+            </div>
+            <div className="setting-group">
+              <label>Audio &amp; Privacy</label>
+              <label className="check-row"><input type="checkbox" checked={audioPrefs.echoCancellation} onChange={e => updateAudioPref({ echoCancellation: e.target.checked })} /> Echo cancellation</label>
+              <label className="check-row"><input type="checkbox" checked={audioPrefs.noiseSuppression} onChange={e => updateAudioPref({ noiseSuppression: e.target.checked })} /> Noise suppression</label>
+              <label className="check-row"><input type="checkbox" checked={audioPrefs.privacyBlur} onChange={e => updateAudioPref({ privacyBlur: e.target.checked })} /> Soft privacy blur (my video)</label>
             </div>
             <button className="primary-button" onClick={async () => {
               setShowDeviceSettings(false)

@@ -98,7 +98,16 @@ const defaultProfile = id => ({
   passwordChangedAt: 0,
   updatedAt: 0,
   preferences: { accent: 'indigo', wallpaper: 'aurora' },
+  mood: { emoji: '🟢', label: 'Available', updatedAt: 0 },
 })
+
+const sanitizeMood = raw => {
+  if (!raw || typeof raw !== 'object') return null
+  const emoji = typeof raw.emoji === 'string' ? raw.emoji.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 8) : ''
+  const label = typeof raw.label === 'string' ? raw.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32) : ''
+  if (!emoji && !label) return null
+  return { emoji: emoji || '💬', label: label || 'Available', updatedAt: Date.now() }
+}
 
 const sanitizePreferences = raw => {
   if (!raw || typeof raw !== 'object') return null
@@ -132,8 +141,20 @@ const sanitizePinnedMessage = raw => {
   }
 }
 
+const defaultScores = () => ({
+  ttt: { Admin: 0, Penguin: 0 },
+  c4: { Admin: 0, Penguin: 0 },
+  rps: { Admin: 0, Penguin: 0 },
+  memory: { Admin: 0, Penguin: 0 },
+})
+
+const sanitizeScorePair = raw => ({
+  Admin: Math.max(0, Math.min(99999, Number(raw?.Admin) || 0)),
+  Penguin: Math.max(0, Math.min(99999, Number(raw?.Penguin) || 0)),
+})
+
 const sanitizeSpace = raw => {
-  if (!raw || typeof raw !== 'object') return { notes: '', dates: [] }
+  if (!raw || typeof raw !== 'object') return { notes: '', dates: [], scores: defaultScores() }
   const notes = typeof raw.notes === 'string' ? raw.notes.slice(0, 10000) : ''
   const dates = Array.isArray(raw.dates)
     ? raw.dates
@@ -146,7 +167,14 @@ const sanitizeSpace = raw => {
           emoji: typeof d.emoji === 'string' ? d.emoji.slice(0, 8) : '✨',
         }))
     : []
-  return { notes, dates }
+  const rawScores = raw.scores && typeof raw.scores === 'object' ? raw.scores : {}
+  const scores = {
+    ttt: sanitizeScorePair(rawScores.ttt),
+    c4: sanitizeScorePair(rawScores.c4),
+    rps: sanitizeScorePair(rawScores.rps),
+    memory: sanitizeScorePair(rawScores.memory),
+  }
+  return { notes, dates, scores }
 }
 
 const applyStoredProfiles = raw => {
@@ -168,6 +196,10 @@ const applyStoredProfiles = raw => {
     const prefs = sanitizePreferences(entry.preferences)
     if (prefs) {
       profiles[id].preferences = { ...profiles[id].preferences, ...prefs }
+    }
+    const mood = sanitizeMood(entry.mood)
+    if (mood) {
+      profiles[id].mood = mood
     }
   }
   if (raw._settings && typeof raw._settings === 'object') {
@@ -232,12 +264,14 @@ const publicProfiles = () => ({
     displayName: profiles.Admin.displayName || 'Admin',
     role: accounts.Admin.role,
     preferences: profiles.Admin.preferences,
+    mood: profiles.Admin.mood || { emoji: '🟢', label: 'Available', updatedAt: 0 },
   },
   Penguin: {
     id: 'Penguin',
     displayName: profiles.Penguin.displayName || 'Penguin',
     role: accounts.Penguin.role,
     preferences: profiles.Penguin.preferences,
+    mood: profiles.Penguin.mood || { emoji: '🟢', label: 'Available', updatedAt: 0 },
   },
 })
 
@@ -508,6 +542,7 @@ const server = http.createServer(async (req, res) => {
       profiles._space = sanitizeSpace({
         notes: Object.prototype.hasOwnProperty.call(body, 'notes') ? body.notes : profiles._space.notes,
         dates: Object.prototype.hasOwnProperty.call(body, 'dates') ? body.dates : profiles._space.dates,
+        scores: Object.prototype.hasOwnProperty.call(body, 'scores') ? body.scores : profiles._space.scores,
       })
       try {
         if (drive.isEnabled()) await drive.saveProfiles(profiles)
@@ -627,7 +662,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Unsupported disappearing messages duration.' })
           return
         }
-        profiles._settings = { disappearingMs: ms }
+        profiles._settings = { ...profiles._settings, disappearingMs: ms }
         settingsChanged = true
       }
 
@@ -822,6 +857,11 @@ wss.on('connection', socket => {
     let message
     try { message = JSON.parse(raw.toString()) } catch { send(socket, { type: 'error', error: 'Invalid message format' }); return }
 
+    if (message.type === 'ping') {
+      send(socket, { type: 'pong', ts: Date.now() })
+      return
+    }
+
     if (message.type === 'register') {
       await profilesReady
       if (socket.readyState !== 1) return
@@ -987,6 +1027,27 @@ wss.on('connection', socket => {
       return
     }
 
+    if (message.type === 'mood_update') {
+      const mood = sanitizeMood(message.mood)
+      if (!mood) return
+      profiles[user].mood = mood
+      saveLocalProfiles()
+      if (drive.isEnabled()) drive.saveProfiles(profiles).catch(() => undefined)
+      broadcastProfiles()
+      return
+    }
+
+    if (message.type === 'message_star') {
+      if (typeof message.id !== 'string' || !message.id) return
+      const starred = Boolean(message.starred)
+      if (drive.isEnabled()) {
+        drive.mutateMessage(message.id, item => ({ ...item, starred })).catch(err => console.error('Drive star save failed:', err.message))
+      }
+      const destination = users.get(partnerOf(user))
+      if (destination) send(destination, { type: 'message_star', from: user, id: message.id, starred })
+      return
+    }
+
     if (message.type === 'read_receipt') {
       if (!Array.isArray(message.messageIds) || !message.messageIds.length) return
       const safeIds = message.messageIds.filter(id => typeof id === 'string' && id.length <= 128).slice(0, 200)
@@ -1089,7 +1150,7 @@ wss.on('connection', socket => {
       return
     }
 
-    if (['offer', 'answer', 'ice', 'call_accept', 'call_reject', 'call_end', 'call_busy', 'key_exchange', 'recording_started', 'recording_stopped'].includes(message.type)) {
+    if (['offer', 'answer', 'ice', 'call_accept', 'call_reject', 'call_end', 'call_busy', 'call_upgrade', 'key_exchange', 'recording_started', 'recording_stopped'].includes(message.type)) {
       if (message.to !== partnerOf(user)) {
         send(socket, { type: 'error', error: 'Signaling can only be sent to the paired user' })
         return
