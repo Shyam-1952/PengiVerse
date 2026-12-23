@@ -63,9 +63,71 @@ const OTP_MAX_ATTEMPTS = 5
 const OTP_RATE_WINDOW_MS = 60 * 60 * 1000
 const OTP_MAX_PER_HOUR_ACCOUNT = 5
 const OTP_MAX_PER_HOUR_IP = 10
+const OTP_VERIFY_WINDOW_MS = 15 * 60 * 1000
+const OTP_VERIFY_MAX_PER_IP = 15
+const AUTH_LOCKOUT_WINDOW_MS = 15 * 60 * 1000
+const AUTH_MAX_FAILS_IP = 10
+const AUTH_MAX_FAILS_ACCOUNT = 8
+const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
+const WS_MAX_CONNS_PER_IP = 15
+const WS_AUTH_TIMEOUT_MS = 15 * 1000
 const otpStore = new Map()
 const otpAccountRate = new Map()
 const otpIpRate = new Map()
+const otpVerifyIpRate = new Map()
+const authFailIpMap = new Map()
+const authFailAccountMap = new Map()
+const wsConnsByIp = new Map()
+
+const isAllowedPushEndpoint = raw => {
+  if (typeof raw !== 'string') return false
+  try {
+    const u = new URL(raw)
+    if (u.protocol !== 'https:') return false
+    const host = u.hostname.toLowerCase()
+    return (
+      host === 'fcm.googleapis.com' ||
+      host.endsWith('.googleapis.com') ||
+      host.endsWith('.push.services.mozilla.com') ||
+      host.endsWith('.push.apple.com') ||
+      host.endsWith('.notify.windows.com')
+    )
+  } catch {
+    return false
+  }
+}
+
+const checkWindowLimit = (map, key, maxCount, windowMs, record = false) => {
+  const now = Date.now()
+  const cutoff = now - windowMs
+  const list = (map.get(key) || []).filter(ts => ts > cutoff)
+  if (list.length >= maxCount) {
+    map.set(key, list)
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((list[0] + windowMs - now) / 1000)) }
+  }
+  if (record) {
+    list.push(now)
+    map.set(key, list)
+  }
+  return { allowed: true, retryAfterSec: 0 }
+}
+
+const recordAuthFailure = (ip, accountId) => {
+  if (ip) checkWindowLimit(authFailIpMap, ip, 9999, AUTH_LOCKOUT_WINDOW_MS, true)
+  if (accountId) checkWindowLimit(authFailAccountMap, accountId, 9999, AUTH_LOCKOUT_WINDOW_MS, true)
+}
+
+const isAuthLockedOut = (ip, accountId) => {
+  if (ip) {
+    const ipCheck = checkWindowLimit(authFailIpMap, ip, AUTH_MAX_FAILS_IP, AUTH_LOCKOUT_WINDOW_MS, false)
+    if (!ipCheck.allowed) return ipCheck
+  }
+  if (accountId) {
+    const acctCheck = checkWindowLimit(authFailAccountMap, accountId, AUTH_MAX_FAILS_ACCOUNT, AUTH_LOCKOUT_WINDOW_MS, false)
+    if (!acctCheck.allowed) return acctCheck
+  }
+  return { allowed: true, retryAfterSec: 0 }
+}
 
 const sanitizeEmail = raw => {
   if (typeof raw !== 'string') return ''
@@ -118,17 +180,19 @@ const pruneExpiredOtps = () => {
   for (const [k, entry] of otpStore.entries()) {
     if (now > entry.expiresAt && now > entry.nextSendAt) otpStore.delete(k)
   }
-  const cutoff = now - OTP_RATE_WINDOW_MS
-  for (const [k, list] of otpAccountRate.entries()) {
-    const kept = list.filter(ts => ts > cutoff)
-    if (kept.length) otpAccountRate.set(k, kept)
-    else otpAccountRate.delete(k)
+  const pruneMap = (map, windowMs) => {
+    const cutoff = now - windowMs
+    for (const [k, list] of map.entries()) {
+      const kept = list.filter(ts => ts > cutoff)
+      if (kept.length) map.set(k, kept)
+      else map.delete(k)
+    }
   }
-  for (const [k, list] of otpIpRate.entries()) {
-    const kept = list.filter(ts => ts > cutoff)
-    if (kept.length) otpIpRate.set(k, kept)
-    else otpIpRate.delete(k)
-  }
+  pruneMap(otpAccountRate, OTP_RATE_WINDOW_MS)
+  pruneMap(otpIpRate, OTP_RATE_WINDOW_MS)
+  pruneMap(otpVerifyIpRate, OTP_VERIFY_WINDOW_MS)
+  pruneMap(authFailIpMap, AUTH_LOCKOUT_WINDOW_MS)
+  pruneMap(authFailAccountMap, AUTH_LOCKOUT_WINDOW_MS)
 }
 const accounts = {
   Shyam: { password: process.env.SHYAM_PASSWORD, role: 'Administrator' },
@@ -863,7 +927,17 @@ const broadcastSessions = username => {
   sendToUser(username, { type: 'sessions_updated', sessions: publicSessionsForUser(username) })
 }
 
+const setSecurityHeaders = res => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
+  res.setHeader('Referrer-Policy', 'no-referrer')
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site')
+  res.setHeader('Permissions-Policy', 'geolocation=(), payment=(), usb=()')
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+}
+
 const setCorsHeaders = (req, res) => {
+  setSecurityHeaders(res)
   const origin = req.headers.origin
   if (origin && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin)
@@ -879,6 +953,7 @@ const sendJson = (res, status, data) => {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(Buffer.byteLength(body)),
+    'Cache-Control': 'no-store',
   })
   res.end(body)
 }
@@ -940,13 +1015,30 @@ const streamRequestToTempFile = (req, maxBytes) => new Promise((resolve, reject)
 const server = http.createServer(async (req, res) => {
   setCorsHeaders(req, res)
   if (req.method === 'OPTIONS') {
+    if (req.headers.origin && !isAllowedOrigin(req.headers.origin)) {
+      sendJson(res, 403, { error: 'Origin not allowed' })
+      return
+    }
     res.writeHead(204)
     res.end()
     return
   }
 
-  const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  let parsedUrl
+  try {
+    parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  } catch {
+    sendJson(res, 400, { error: 'Invalid request URL' })
+    return
+  }
   const pathname = parsedUrl.pathname
+
+  // Block cross-origin state-changing browser requests from unauthorized origins
+  if (pathname.startsWith('/api/') && req.headers.origin && !isAllowedOrigin(req.headers.origin)) {
+    console.warn(`Blocked cross-origin request: origin=${String(req.headers.origin).slice(0, 80)} path=${pathname}`)
+    sendJson(res, 403, { error: 'Origin not allowed' })
+    return
+  }
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/healthz')) {
     sendJson(res, 200, {
@@ -1042,6 +1134,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && pathname === '/api/auth/otp/verify') {
+      const ip = getClientIp(req)
+      const verifyLimit = checkWindowLimit(otpVerifyIpRate, ip, OTP_VERIFY_MAX_PER_IP, OTP_VERIFY_WINDOW_MS, true)
+      if (!verifyLimit.allowed) {
+        sendJson(res, 429, { error: 'Too many verification attempts. Please try again later.', retryAfterSec: verifyLimit.retryAfterSec })
+        return
+      }
       let body
       try {
         body = JSON.parse((await readRequestBody(req, 8 * 1024)).toString('utf8') || '{}')
@@ -1511,8 +1609,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Invalid subscription payload' })
         return
       }
-      if (!sub?.endpoint || typeof sub.endpoint !== 'string') {
-        sendJson(res, 400, { error: 'Subscription endpoint is required' })
+      if (!sub?.endpoint || typeof sub.endpoint !== 'string' || !isAllowedPushEndpoint(sub.endpoint)) {
+        sendJson(res, 400, { error: 'A valid HTTPS browser push subscription endpoint is required.' })
         return
       }
       const list = (profiles._push[session.user] || []).filter(s => s.endpoint !== sub.endpoint)
@@ -1637,7 +1735,14 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Enter your current password to set a new one.' })
           return
         }
+        const clientIp = getClientIp(req)
+        const lockState = isAuthLockedOut(clientIp, accountId)
+        if (!lockState.allowed) {
+          sendJson(res, 429, { error: `Too many failed attempts. Try again in ${Math.ceil(lockState.retryAfterSec / 60)} min.` })
+          return
+        }
         if (!verifyAccountPassword(accountId, currentPassword)) {
+          recordAuthFailure(clientIp, accountId)
           profiles[accountId] = prevProfile
           profiles._settings = prevSettings
           console.warn(`Profile password change rejected: reason=invalid_current_password user=${accountId}`)
@@ -1680,7 +1785,14 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Enter your current password to update your login email.' })
           return
         }
+        const clientIp = getClientIp(req)
+        const lockState = isAuthLockedOut(clientIp, accountId)
+        if (!lockState.allowed) {
+          sendJson(res, 429, { error: `Too many failed attempts. Try again in ${Math.ceil(lockState.retryAfterSec / 60)} min.` })
+          return
+        }
         if (!verifyAccountPassword(accountId, currentPassword)) {
+          recordAuthFailure(clientIp, accountId)
           profiles[accountId] = prevProfile
           profiles._settings = prevSettings
           console.warn(`Profile email change rejected: reason=invalid_current_password user=${accountId}`)
@@ -1832,6 +1944,8 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Length': String(data.length),
+            'Content-Disposition': 'attachment',
+            'X-Content-Type-Options': 'nosniff',
             'Cache-Control': 'private, max-age=3600',
           })
           res.end(data)
@@ -1849,7 +1963,25 @@ const server = http.createServer(async (req, res) => {
   sendJson(res, 404, { error: 'Not found' })
 })
 
-const wss = new WebSocketServer({ server })
+const wss = new WebSocketServer({
+  server,
+  maxPayload: WS_MAX_PAYLOAD_BYTES,
+  verifyClient: (info, cb) => {
+    const origin = info.origin
+    if (origin && !isAllowedOrigin(origin)) {
+      console.warn(`Blocked cross-origin WebSocket: origin=${String(origin).slice(0, 80)}`)
+      cb(false, 403, 'Origin not allowed')
+      return
+    }
+    const ip = getClientIp(info.req)
+    const count = wsConnsByIp.get(ip) || 0
+    if (count >= WS_MAX_CONNS_PER_IP) {
+      cb(false, 429, 'Too many connections')
+      return
+    }
+    cb(true)
+  },
+})
 
 const send = (socket, payload) => {
   if (socket?.readyState === 1) socket.send(JSON.stringify(payload))
@@ -1857,13 +1989,29 @@ const send = (socket, payload) => {
 
 const partnerOf = username => username === 'Shyam' ? 'Penguin' : 'Shyam'
 
-wss.on('connection', socket => {
+wss.on('connection', (socket, req) => {
   let user = null
+  const clientIp = getClientIp(req)
+  wsConnsByIp.set(clientIp, (wsConnsByIp.get(clientIp) || 0) + 1)
   socket.socketId = crypto.randomUUID()
+  const authTimer = setTimeout(() => {
+    if (!user && socket.readyState === 1) {
+      send(socket, { type: 'auth_error', error: 'Authentication timeout' })
+      socket.close(4001, 'Auth timeout')
+    }
+  }, WS_AUTH_TIMEOUT_MS)
+  const releaseIpSlot = () => {
+    clearTimeout(authTimer)
+    const cur = (wsConnsByIp.get(clientIp) || 1) - 1
+    if (cur <= 0) wsConnsByIp.delete(clientIp)
+    else wsConnsByIp.set(clientIp, cur)
+  }
+  socket.once('close', releaseIpSlot)
 
   socket.on('message', async raw => {
     let message
     try { message = JSON.parse(raw.toString()) } catch { send(socket, { type: 'error', error: 'Invalid message format' }); return }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) return
 
     if (message.type === 'ping') {
       send(socket, { type: 'pong', ts: Date.now() })
@@ -1874,13 +2022,23 @@ wss.on('connection', socket => {
       await profilesReady
       if (socket.readyState !== 1) return
       const accountId = resolveAccountId(message.user)
+      const lockState = isAuthLockedOut(clientIp, accountId)
+      if (!lockState.allowed) {
+        send(socket, {
+          type: 'auth_error',
+          error: `Too many failed login attempts. Try again in ${Math.ceil(lockState.retryAfterSec / 60)} min.`,
+        })
+        socket.close(4029, 'Too many attempts')
+        return
+      }
       const account = accountId ? accounts[accountId] : null
       const tokenSession = message.token ? verifySessionToken(message.token) : null
       const validPassword = Boolean(accountId && message.password && verifyAccountPassword(accountId, message.password))
       const validToken = Boolean(accountId && tokenSession && tokenSession.user === accountId)
       if (!validPassword && !validToken) {
+        if (!message.token) recordAuthFailure(clientIp, accountId)
         const reason = !accountId ? 'unknown_user' : message.token ? 'invalid_token' : 'invalid_password'
-        console.warn(`Auth rejected: reason=${reason}${accountId ? ` user=${accountId}` : ''}`)
+        console.warn(`Auth rejected: reason=${reason}${accountId ? ` user=${accountId}` : ''} ip=${clientIp}`)
         send(socket, {
           type: 'auth_error',
           error: message.token ? 'Session expired. Please sign in again.' : 'Invalid username or password',
@@ -1888,6 +2046,8 @@ wss.on('connection', socket => {
         socket.close(4001, 'Unauthorized')
         return
       }
+      clearTimeout(authTimer)
+      if (validPassword) authFailAccountMap.delete(accountId)
       if (user && user !== accountId) {
         removeUserSocket(user, socket)
         cleanupSocketFromCalls(socket, user)
@@ -2585,6 +2745,10 @@ wss.on('close', () => {
   clearInterval(schedulerTimer)
 })
 
+server.headersTimeout = 15_000
+server.requestTimeout = 300_000
+server.keepAliveTimeout = 65_000
+
 server.listen(port, '0.0.0.0', () => {
-  console.log(`PengiVerse signaling server listening on http/ws://0.0.0.0:${port} (drive=${drive.isEnabled() ? 'enabled' : 'disabled'})`)
+  console.log(`PengiVerse signaling server listening on http/ws://0.0.0.0:${port} (drive=${drive.isEnabled() ? 'enabled' : 'disabled'}, emailLock=Shyam:${isEmailLockedByEnv('Shyam') ? 'on' : 'off'},Penguin:${isEmailLockedByEnv('Penguin') ? 'on' : 'off'})`)
 })
