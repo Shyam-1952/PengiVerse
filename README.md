@@ -54,6 +54,24 @@ Set `VITE_SIGNALING_URL=ws://localhost:8080` in `.env` for local development.
 
 Run `node signaling-server/get-drive-token.js` once locally with `GOOGLE_DRIVE_CLIENT_ID` and `GOOGLE_DRIVE_CLIENT_SECRET` to obtain `GOOGLE_DRIVE_REFRESH_TOKEN` (`drive.file` scope only). Keep the OAuth consent screen **In production** to avoid 7-day token expiry (verification is not required for personal use).
 
+## Free Gmail OTP Login Setup (Dedicated Google Account Supported)
+
+Works on Render's free tier because it sends via the **Gmail API over HTTPS (port 443)** instead of blocked SMTP ports.
+
+1. In Google Cloud Console (using your dedicated PengiVerse `@gmail.com` account), create or select a project and enable **Gmail API**.
+2. Set OAuth consent screen to **In production** (avoids 7-day refresh token expiry) and create an OAuth Client ID with redirect URI `http://127.0.0.1:53683/callback` (Desktop app also works).
+3. Run `node signaling-server/get-gmail-token.js` once locally:
+   ```bash
+   GMAIL_CLIENT_ID="your-id" GMAIL_CLIENT_SECRET="your-secret" node signaling-server/get-gmail-token.js
+   ```
+   Sign in with the dedicated `@gmail.com` account and copy `GMAIL_REFRESH_TOKEN`.
+4. Add these environment variables on Render:
+   - `GMAIL_CLIENT_ID` *(separate from Drive; optional if reusing `GOOGLE_DRIVE_CLIENT_ID`)*
+   - `GMAIL_CLIENT_SECRET` *(separate from Drive; optional if reusing `GOOGLE_DRIVE_CLIENT_SECRET`)*
+   - `GMAIL_REFRESH_TOKEN` *(printed by the script)*
+   - `GMAIL_FROM` *(optional, e.g. `PengiVerse <you@gmail.com>`)*
+   - `ADMIN_EMAIL` / `PENGUIN_EMAIL` *(optional defaults — users can also set/change their login email in Account Settings)*
+
 ## Build
 
 ```bash

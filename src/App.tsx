@@ -371,6 +371,17 @@ function App() {
   const [profileError, setProfileError] = useState('')
   const [profileSuccess, setProfileSuccess] = useState('')
   const [signingIn, setSigningIn] = useState(false)
+  const [loginMode, setLoginMode] = useState<'password' | 'otp'>('password')
+  const [emailOtpEnabled, setEmailOtpEnabled] = useState<boolean | null>(null)
+  const [otpEmail, setOtpEmail] = useState('')
+  const [otpCode, setOtpCode] = useState('')
+  const [otpStep, setOtpStep] = useState<'email' | 'code'>('email')
+  const [otpNotice, setOtpNotice] = useState('')
+  const [otpBusy, setOtpBusy] = useState(false)
+  const [otpCooldown, setOtpCooldown] = useState(0)
+  const [profileEmail, setProfileEmail] = useState('')
+  const [profileEmailSource, setProfileEmailSource] = useState<'profile' | 'env' | 'none'>('none')
+  const [profileEmailPassword, setProfileEmailPassword] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [authError, setAuthError] = useState('')
@@ -613,11 +624,26 @@ function App() {
     let done = false
     const wakeTimer = window.setTimeout(() => { if (!done) setRenderWakeState('waking') }, 1200)
     fetch(healthUrl, { method: 'GET' })
-      .then(res => { if (res.ok) setRenderWakeState('ready') })
+      .then(async res => {
+        if (!res.ok) return
+        setRenderWakeState('ready')
+        const data = await res.json().catch(() => null)
+        if (data && typeof data.emailOtpEnabled === 'boolean') {
+          setEmailOtpEnabled(data.emailOtpEnabled)
+        }
+      })
       .catch(() => undefined)
       .finally(() => { done = true; window.clearTimeout(wakeTimer) })
     return () => { done = true; window.clearTimeout(wakeTimer) }
   }, [])
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return
+    const timer = window.setInterval(() => {
+      setOtpCooldown(prev => (prev > 1 ? prev - 1 : 0))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [otpCooldown])
 
   // Auto-fetch Drive quota whenever Media Gallery opens
   useEffect(() => {
@@ -1920,16 +1946,171 @@ function App() {
     setPendingLogin({ username: trimmed })
   }
 
+  const getSignalingHttpBase = () => {
+    if (apiBaseRef.current) return apiBaseRef.current
+    const wsUrl = (import.meta as any).env?.VITE_SIGNALING_URL || `ws://${window.location.hostname}:8080`
+    return signalingHttpBase(wsUrl)
+  }
+
+  const handleRequestOtp = async (event?: React.FormEvent) => {
+    event?.preventDefault()
+    if (otpBusy || signingIn) return
+    if (!isSecureCommunicationContext()) {
+      setAuthError(secureContextError())
+      return
+    }
+    const cleanEmail = otpEmail.trim().toLowerCase()
+    if (!cleanEmail || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(cleanEmail)) {
+      setAuthError('Enter a valid email address.')
+      setOtpNotice('')
+      return
+    }
+    setOtpBusy(true)
+    setAuthError('')
+    setOtpNotice('')
+    try {
+      const res = await fetch(`${getSignalingHttpBase()}/api/auth/otp/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        if (res.status === 503) setEmailOtpEnabled(false)
+        if (typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0) {
+          setOtpCooldown(data.retryAfterSec)
+        }
+        setAuthError(data.error || 'Could not send OTP code.')
+        return
+      }
+      setOtpStep('code')
+      setOtpCode('')
+      setOtpCooldown(typeof data.cooldownSec === 'number' ? data.cooldownSec : 60)
+      setOtpNotice(data.message || 'If that email matches an account, a 6-digit code has been sent.')
+    } catch {
+      setAuthError('Could not reach the server. Please try again.')
+    } finally {
+      setOtpBusy(false)
+    }
+  }
+
+  const handleVerifyOtp = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (otpBusy || signingIn) return
+    const cleanEmail = otpEmail.trim().toLowerCase()
+    const cleanCode = otpCode.replace(/\s+/g, '')
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setAuthError('Enter the 6-digit code from your email.')
+      return
+    }
+    setOtpBusy(true)
+    setAuthError('')
+    try {
+      const res = await fetch(`${getSignalingHttpBase()}/api/auth/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.token || (data.user !== 'Admin' && data.user !== 'Penguin')) {
+        setAuthError(data.error || 'Invalid or expired code.')
+        return
+      }
+      const resolvedRole: Role = data.role === 'Administrator' || data.role === 'Standard User'
+        ? data.role
+        : ACCOUNTS[data.user as AccountId].role
+      passwordRef.current = ''
+      sessionTokenRef.current = data.token
+      saveSession({ username: data.user, role: resolvedRole, token: data.token })
+      setOtpCode('')
+      setOtpNotice('')
+      setSigningIn(true)
+      setPendingLogin({ username: data.user })
+    } catch {
+      setAuthError('Could not verify code right now. Please try again.')
+    } finally {
+      setOtpBusy(false)
+    }
+  }
+
   const openProfileSettings = () => {
     if (!user) return
     setShowDeviceSettings(false)
     setProfileDisplayName(profiles[user.username])
+    setProfileEmailPassword('')
     setCurrentPasswordInput('')
     setNewPasswordInput('')
     setConfirmPasswordInput('')
     setProfileError('')
     setProfileSuccess('')
     setShowProfileSettings(true)
+    if (sessionTokenRef.current && apiBaseRef.current) {
+      fetch(`${apiBaseRef.current}/api/profile`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => {
+          if (!data) return
+          if (typeof data.email === 'string') setProfileEmail(data.email)
+          if (data.emailSource === 'profile' || data.emailSource === 'env' || data.emailSource === 'none') {
+            setProfileEmailSource(data.emailSource)
+          }
+          if (typeof data.emailOtpEnabled === 'boolean') setEmailOtpEnabled(data.emailOtpEnabled)
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  const saveLoginEmail = async (event: React.SyntheticEvent, clear = false) => {
+    event.preventDefault()
+    if (!user || profileBusy) return
+    const trimmed = clear ? '' : profileEmail.trim().toLowerCase()
+    if (!clear && (!trimmed || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(trimmed))) {
+      setProfileError('Enter a valid email address.')
+      setProfileSuccess('')
+      return
+    }
+    if (!profileEmailPassword) {
+      setProfileError('Enter your current password to update your login email.')
+      setProfileSuccess('')
+      return
+    }
+    if (!sessionTokenRef.current || !apiBaseRef.current) {
+      setProfileError('Not connected to signaling server yet.')
+      setProfileSuccess('')
+      return
+    }
+    setProfileBusy(true)
+    setProfileError('')
+    setProfileSuccess('')
+    try {
+      const res = await fetch(`${apiBaseRef.current}/api/profile`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionTokenRef.current}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: trimmed,
+          currentPassword: profileEmailPassword,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setProfileError(data.error || 'Could not update login email.')
+        return
+      }
+      setProfileEmail(typeof data.email === 'string' ? data.email : trimmed)
+      if (data.emailSource === 'profile' || data.emailSource === 'env' || data.emailSource === 'none') {
+        setProfileEmailSource(data.emailSource)
+      }
+      setProfileEmailPassword('')
+      setProfileSuccess(clear ? 'Saved login email removed.' : 'Login email updated for Email OTP sign-in.')
+    } catch {
+      setProfileError('Network error while updating login email.')
+    } finally {
+      setProfileBusy(false)
+    }
   }
 
   const saveDisplayName = async (event: React.FormEvent) => {
@@ -2120,6 +2301,14 @@ function App() {
     setDeliveryError('')
     setAuthError(options?.notice || '')
     setSigningIn(false)
+    setLoginMode('password')
+    setOtpStep('email')
+    setOtpEmail('')
+    setOtpCode('')
+    setOtpNotice('')
+    setOtpCooldown(0)
+    setProfileEmail('')
+    setProfileEmailPassword('')
     setPendingLogin(null)
     setUsername('')
     setPassword('')
@@ -4380,12 +4569,78 @@ function App() {
             </div>
           </div>
           <div className="login-heading"><p>WELCOME BACK</p><h2>Sign in</h2></div>
-          <form onSubmit={handleLogin}>
-            <label>Username<input value={username} onChange={e => { setUsername(e.target.value); if (authError) setAuthError('') }} placeholder="Enter username" autoComplete="username" /></label>
-            <label>Password<input value={password} onChange={e => { setPassword(e.target.value); if (authError) setAuthError('') }} placeholder="Enter password" type="password" autoComplete="current-password" /></label>
-            {authError && <p className="auth-error">{authError}</p>}
-            <button className="primary-button" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : <>Continue <ArrowUp size={18} /></>}</button>
-          </form>
+          <div className="login-mode-tabs" role="tablist" aria-label="Sign in method">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={loginMode === 'password'}
+              className={loginMode === 'password' ? 'active' : ''}
+              onClick={() => { setLoginMode('password'); setAuthError(''); setOtpNotice('') }}
+            >
+              Password
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={loginMode === 'otp'}
+              className={loginMode === 'otp' ? 'active' : ''}
+              onClick={() => { setLoginMode('otp'); setAuthError(''); setOtpNotice('') }}
+            >
+              Email OTP
+            </button>
+          </div>
+          {loginMode === 'password' ? (
+            <form onSubmit={handleLogin}>
+              <label>Username<input value={username} onChange={e => { setUsername(e.target.value); if (authError) setAuthError('') }} placeholder="Enter username" autoComplete="username" /></label>
+              <label>Password<input value={password} onChange={e => { setPassword(e.target.value); if (authError) setAuthError('') }} placeholder="Enter password" type="password" autoComplete="current-password" /></label>
+              {authError && <p className="auth-error">{authError}</p>}
+              <button className="primary-button" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : <>Continue <ArrowUp size={18} /></>}</button>
+            </form>
+          ) : otpStep === 'email' ? (
+            <form onSubmit={handleRequestOtp}>
+              <label>Gmail / Email address<input type="email" value={otpEmail} onChange={e => { setOtpEmail(e.target.value); if (authError) setAuthError('') }} placeholder="you@gmail.com" autoComplete="email" autoFocus /></label>
+              {emailOtpEnabled === false && (
+                <p className="otp-info-note">Email OTP is not configured on the server yet. Add <code>GMAIL_REFRESH_TOKEN</code> on Render, or sign in with your password.</p>
+              )}
+              {authError && <p className="auth-error">{authError}</p>}
+              <button className="primary-button" type="submit" disabled={otpBusy || emailOtpEnabled === false}>
+                {otpBusy ? 'Sending code…' : <>Send OTP code <ArrowUp size={18} /></>}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleVerifyOtp}>
+              <div className="otp-target-row">
+                <span>Code sent to <strong>{otpEmail.trim().toLowerCase()}</strong></span>
+                <button type="button" className="otp-link-btn" onClick={() => { setOtpStep('email'); setOtpCode(''); setAuthError(''); setOtpNotice('') }}>Change</button>
+              </div>
+              <label>6-digit login code
+                <input
+                  className="otp-code-input"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={e => { setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6)); if (authError) setAuthError('') }}
+                  placeholder="000000"
+                  autoFocus
+                />
+              </label>
+              {otpNotice && <p className="profile-success otp-notice-text">{otpNotice}</p>}
+              {authError && <p className="auth-error">{authError}</p>}
+              <button className="primary-button" type="submit" disabled={otpBusy || signingIn || otpCode.length !== 6}>
+                {otpBusy || signingIn ? 'Verifying…' : <>Verify &amp; sign in <ArrowUp size={18} /></>}
+              </button>
+              <button
+                type="button"
+                className="secondary-button otp-resend-btn"
+                disabled={otpBusy || otpCooldown > 0}
+                onClick={() => handleRequestOtp()}
+              >
+                {otpCooldown > 0 ? `Resend code in ${otpCooldown}s` : 'Resend code'}
+              </button>
+            </form>
+          )}
           <div className="security-note"><LockKeyhole size={14} /> {renderWakeState === 'waking' ? 'Waking server… first load may take a moment' : 'End-to-end encrypted session'}</div>
         </section>
       </main>
@@ -5112,6 +5367,56 @@ function App() {
                 <button className="primary-button compact-button" type="submit" disabled={profileBusy}>
                   {profileBusy ? 'Saving…' : 'Save name'}
                 </button>
+              </form>
+
+              <div className="profile-divider" />
+
+              <form className="profile-form" onSubmit={e => saveLoginEmail(e, false)}>
+                <div className="setting-group">
+                  <label htmlFor="profile-login-email">Login email for Email OTP</label>
+                  <input
+                    id="profile-login-email"
+                    type="email"
+                    autoComplete="email"
+                    value={profileEmail}
+                    onChange={e => setProfileEmail(e.target.value)}
+                    placeholder="you@gmail.com"
+                    disabled={profileBusy}
+                  />
+                  {profileEmailSource === 'env' && (
+                    <span className="otp-info-note">Using default from Render env var. Saving here overrides it.</span>
+                  )}
+                  {emailOtpEnabled === false && (
+                    <span className="otp-info-note">Server Gmail sender not configured yet (set <code>GMAIL_REFRESH_TOKEN</code> on Render).</span>
+                  )}
+                </div>
+                <div className="setting-group">
+                  <label htmlFor="profile-email-password">Current password (required to change email)</label>
+                  <input
+                    id="profile-email-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={profileEmailPassword}
+                    onChange={e => setProfileEmailPassword(e.target.value)}
+                    placeholder="Confirm with current password"
+                    disabled={profileBusy}
+                  />
+                </div>
+                <div className="pin-row">
+                  <button className="primary-button compact-button" type="submit" disabled={profileBusy} style={{ flex: 1 }}>
+                    {profileBusy ? 'Saving…' : 'Save email'}
+                  </button>
+                  {profileEmailSource === 'profile' && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={profileBusy}
+                      onClick={e => saveLoginEmail(e, true)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               </form>
 
               <div className="profile-divider" />

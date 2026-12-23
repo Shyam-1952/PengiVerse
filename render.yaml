@@ -21,3 +21,15 @@ services:
         sync: false
       - key: STORAGE_ENCRYPTION_KEY
         sync: false
+      - key: GMAIL_CLIENT_ID
+        sync: false
+      - key: GMAIL_CLIENT_SECRET
+        sync: false
+      - key: GMAIL_REFRESH_TOKEN
+        sync: false
+      - key: GMAIL_FROM
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: PENGUIN_EMAIL
+        sync: false

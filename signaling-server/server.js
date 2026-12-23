@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 import { fileURLToPath, URL } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { DriveStorage, sanitizeMediaId } from './drive.js'
+import { GmailSender } from './gmail.js'
 
 let webPush = null
 const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || ''
@@ -54,6 +55,79 @@ const storageKeyBase64 = crypto
   .update(process.env.STORAGE_ENCRYPTION_KEY || `pengiverse-storage\0${process.env.ADMIN_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
   .digest('base64')
 const drive = new DriveStorage()
+const gmail = new GmailSender()
+
+const OTP_TTL_MS = 5 * 60 * 1000
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000
+const OTP_MAX_ATTEMPTS = 5
+const OTP_RATE_WINDOW_MS = 60 * 60 * 1000
+const OTP_MAX_PER_HOUR_ACCOUNT = 5
+const OTP_MAX_PER_HOUR_IP = 10
+const otpStore = new Map()
+const otpAccountRate = new Map()
+const otpIpRate = new Map()
+
+const sanitizeEmail = raw => {
+  if (typeof raw !== 'string') return ''
+  const cleaned = raw.trim().toLowerCase()
+  if (!cleaned || cleaned.length > 254) return ''
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(cleaned)) return ''
+  return cleaned
+}
+
+const envDefaultEmail = id => {
+  const raw = id === 'Admin' ? process.env.ADMIN_EMAIL : process.env.PENGUIN_EMAIL
+  return sanitizeEmail(raw || '')
+}
+
+const hashOtpCode = (code, salt) => (
+  crypto.createHmac('sha256', sessionSecret).update(`${salt}\0${code}`).digest()
+)
+
+const verifyOtpCode = (code, entry) => {
+  if (!entry || typeof code !== 'string') return false
+  const actual = hashOtpCode(code, entry.salt)
+  return actual.length === entry.hash.length && crypto.timingSafeEqual(actual, entry.hash)
+}
+
+const getClientIp = req => {
+  const fwd = req.headers['x-forwarded-for']
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim()
+  return req.socket?.remoteAddress || 'unknown'
+}
+
+const checkSlidingRate = (map, key, maxCount, record = false) => {
+  const now = Date.now()
+  const cutoff = now - OTP_RATE_WINDOW_MS
+  const list = (map.get(key) || []).filter(ts => ts > cutoff)
+  if (list.length >= maxCount) {
+    map.set(key, list)
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((list[0] + OTP_RATE_WINDOW_MS - now) / 1000)) }
+  }
+  if (record) {
+    list.push(now)
+    map.set(key, list)
+  }
+  return { allowed: true, retryAfterSec: 0 }
+}
+
+const pruneExpiredOtps = () => {
+  const now = Date.now()
+  for (const [k, entry] of otpStore.entries()) {
+    if (now > entry.expiresAt && now > entry.nextSendAt) otpStore.delete(k)
+  }
+  const cutoff = now - OTP_RATE_WINDOW_MS
+  for (const [k, list] of otpAccountRate.entries()) {
+    const kept = list.filter(ts => ts > cutoff)
+    if (kept.length) otpAccountRate.set(k, kept)
+    else otpAccountRate.delete(k)
+  }
+  for (const [k, list] of otpIpRate.entries()) {
+    const kept = list.filter(ts => ts > cutoff)
+    if (kept.length) otpIpRate.set(k, kept)
+    else otpIpRate.delete(k)
+  }
+}
 const accounts = {
   Admin: { password: process.env.ADMIN_PASSWORD, role: 'Administrator' },
   Penguin: { password: process.env.PENGUIN_PASSWORD, role: 'Standard User' },
@@ -339,6 +413,7 @@ const ALLOWED_DISAPPEARING_MS = new Set([0, 24 * 60 * 60 * 1000, 7 * 24 * 60 * 6
 
 const defaultProfile = id => ({
   displayName: id,
+  email: '',
   passwordHash: null,
   passwordChangedAt: 0,
   updatedAt: 0,
@@ -445,6 +520,10 @@ const applyStoredProfiles = raw => {
     if (!entry || typeof entry !== 'object') continue
     const nextName = sanitizeDisplayName(entry.displayName)
     if (nextName && nextName.length <= 32) profiles[id].displayName = nextName
+    if (typeof entry.email === 'string') {
+      const cleanedEmail = sanitizeEmail(entry.email)
+      profiles[id].email = cleanedEmail || ''
+    }
     if (typeof entry.passwordHash === 'string' && entry.passwordHash.includes(':')) {
       profiles[id].passwordHash = entry.passwordHash
     }
@@ -638,6 +717,21 @@ const sendPushToUser = async (targetUser, payload) => {
   }
 }
 
+const effectiveEmailOf = id => {
+  const stored = sanitizeEmail(profiles[id]?.email || '')
+  return stored || envDefaultEmail(id)
+}
+
+const resolveAccountByEmail = raw => {
+  const needle = sanitizeEmail(raw)
+  if (!needle) return null
+  for (const id of ACCOUNT_IDS) {
+    const accountEmail = effectiveEmailOf(id)
+    if (accountEmail && constantTimeStringEqual(accountEmail, needle)) return id
+  }
+  return null
+}
+
 const resolveAccountId = raw => {
   if (typeof raw !== 'string') return null
   const needle = raw.trim().toLowerCase()
@@ -777,12 +871,153 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/healthz')) {
-    sendJson(res, 200, { ok: true, driveEnabled: drive.isEnabled(), pushEnabled })
+    sendJson(res, 200, { ok: true, driveEnabled: drive.isEnabled(), pushEnabled, emailOtpEnabled: gmail.isEnabled() })
     return
   }
 
   if (pathname.startsWith('/api/')) {
     await profilesReady
+
+    // Public Email OTP login endpoints (no existing session token required)
+    if (req.method === 'GET' && pathname === '/api/auth/otp/status') {
+      sendJson(res, 200, { emailOtpEnabled: gmail.isEnabled() })
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/otp/request') {
+      if (!gmail.isEnabled()) {
+        sendJson(res, 503, { error: 'Email OTP is not configured on the server yet. Set GMAIL_REFRESH_TOKEN on Render.' })
+        return
+      }
+      let body
+      try {
+        body = JSON.parse((await readRequestBody(req, 8 * 1024)).toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body.' })
+        return
+      }
+      const email = sanitizeEmail(body.email)
+      if (!email) {
+        sendJson(res, 400, { error: 'Enter a valid email address.' })
+        return
+      }
+      const ip = getClientIp(req)
+      const ipLimit = checkSlidingRate(otpIpRate, ip, OTP_MAX_PER_HOUR_IP, true)
+      if (!ipLimit.allowed) {
+        sendJson(res, 429, { error: 'Too many code requests. Please try again later.', retryAfterSec: ipLimit.retryAfterSec })
+        return
+      }
+      const accountId = resolveAccountByEmail(email)
+      if (!accountId) {
+        // Generic response prevents email enumeration
+        console.warn(`OTP request ignored: reason=unknown_email ip=${ip}`)
+        sendJson(res, 200, {
+          ok: true,
+          message: 'If that email matches an account, a 6-digit code has been sent.',
+          cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+          expiresInSec: Math.round(OTP_TTL_MS / 1000),
+        })
+        return
+      }
+      const now = Date.now()
+      const existing = otpStore.get(accountId)
+      if (existing && now < existing.nextSendAt) {
+        const waitSec = Math.max(1, Math.ceil((existing.nextSendAt - now) / 1000))
+        sendJson(res, 429, { error: `Please wait ${waitSec}s before requesting another code.`, retryAfterSec: waitSec })
+        return
+      }
+      const acctLimit = checkSlidingRate(otpAccountRate, accountId, OTP_MAX_PER_HOUR_ACCOUNT, true)
+      if (!acctLimit.allowed) {
+        sendJson(res, 429, { error: 'Hourly OTP limit reached for this account. Try again later or use your password.', retryAfterSec: acctLimit.retryAfterSec })
+        return
+      }
+      const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0')
+      const salt = crypto.randomBytes(16).toString('hex')
+      otpStore.set(accountId, {
+        salt,
+        hash: hashOtpCode(code, salt),
+        expiresAt: now + OTP_TTL_MS,
+        attempts: 0,
+        nextSendAt: now + OTP_RESEND_COOLDOWN_MS,
+      })
+      try {
+        await gmail.sendOtpEmail({
+          to: email,
+          displayName: profiles[accountId].displayName || accountId,
+          code,
+          ttlMinutes: Math.round(OTP_TTL_MS / 60_000),
+        })
+        sendJson(res, 200, {
+          ok: true,
+          message: 'If that email matches an account, a 6-digit code has been sent.',
+          cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+          expiresInSec: Math.round(OTP_TTL_MS / 1000),
+        })
+      } catch (err) {
+        otpStore.delete(accountId)
+        console.error('Gmail OTP send failed:', err.message)
+        sendJson(res, 502, { error: 'Could not send OTP email right now. Please try again or use your password.' })
+      }
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/otp/verify') {
+      let body
+      try {
+        body = JSON.parse((await readRequestBody(req, 8 * 1024)).toString('utf8') || '{}')
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body.' })
+        return
+      }
+      const email = sanitizeEmail(body.email)
+      const code = String(body.code || '').replace(/\s+/g, '')
+      if (!email || !/^\d{6}$/.test(code)) {
+        sendJson(res, 400, { error: 'Enter a valid email and 6-digit code.' })
+        return
+      }
+      const accountId = resolveAccountByEmail(email)
+      const entry = accountId ? otpStore.get(accountId) : null
+      if (!accountId || !entry) {
+        sendJson(res, 401, { error: 'Invalid or expired code. Please request a new one.' })
+        return
+      }
+      if (Date.now() > entry.expiresAt) {
+        otpStore.delete(accountId)
+        sendJson(res, 401, { error: 'This code has expired. Please request a new one.' })
+        return
+      }
+      if (entry.attempts >= OTP_MAX_ATTEMPTS) {
+        otpStore.delete(accountId)
+        sendJson(res, 429, { error: 'Too many wrong attempts. Please request a new code.' })
+        return
+      }
+      if (!verifyOtpCode(code, entry)) {
+        entry.attempts += 1
+        if (entry.attempts >= OTP_MAX_ATTEMPTS) {
+          otpStore.delete(accountId)
+          sendJson(res, 429, { error: 'Too many wrong attempts. Please request a new code.' })
+          return
+        }
+        const left = OTP_MAX_ATTEMPTS - entry.attempts
+        sendJson(res, 401, { error: `Incorrect code. ${left} attempt${left === 1 ? '' : 's'} left.` })
+        return
+      }
+      // Single-use: invalidate immediately on success
+      otpStore.delete(accountId)
+      const role = accounts[accountId].role
+      const token = createSessionToken(accountId, role)
+      profiles[accountId].lastSeenAt = Date.now()
+      saveLocalProfiles()
+      sendJson(res, 200, {
+        ok: true,
+        user: accountId,
+        role,
+        displayName: profiles[accountId].displayName || accountId,
+        token,
+      })
+      return
+    }
+
     const isWatchStream = req.method === 'GET' && pathname.startsWith('/api/watch/stream/')
     const queryToken = isWatchStream ? parsedUrl.searchParams.get('token') : ''
     const session = authenticateHttp(req) || (queryToken ? verifySessionToken(queryToken) : null)
@@ -1201,10 +1436,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/profile') {
+      const storedEmail = sanitizeEmail(profiles[session.user].email || '')
+      const defaultEmail = envDefaultEmail(session.user)
       sendJson(res, 200, {
         user: session.user,
         role: session.role,
         displayName: profiles[session.user].displayName,
+        email: storedEmail || defaultEmail,
+        emailSource: storedEmail ? 'profile' : defaultEmail ? 'env' : 'none',
+        emailOtpEnabled: gmail.isEnabled(),
         preferences: profiles[session.user].preferences,
         settings: publicSettings(),
         profiles: publicProfiles(),
@@ -1226,11 +1466,12 @@ const server = http.createServer(async (req, res) => {
       const accountId = session.user
       const partnerId = partnerOf(accountId)
       const hasName = Object.prototype.hasOwnProperty.call(body, 'displayName')
+      const hasEmail = Object.prototype.hasOwnProperty.call(body, 'email')
       const hasPassword = Object.prototype.hasOwnProperty.call(body, 'newPassword') && body.newPassword !== ''
       const hasPreferences = Object.prototype.hasOwnProperty.call(body, 'preferences')
       const hasDisappearing = Object.prototype.hasOwnProperty.call(body, 'disappearingMs')
-      if (!hasName && !hasPassword && !hasPreferences && !hasDisappearing) {
-        sendJson(res, 400, { error: 'Provide a profile, password, or preference update.' })
+      if (!hasName && !hasEmail && !hasPassword && !hasPreferences && !hasDisappearing) {
+        sendJson(res, 400, { error: 'Provide a profile, email, password, or preference update.' })
         return
       }
 
@@ -1318,6 +1559,53 @@ const server = http.createServer(async (req, res) => {
         passwordChanged = true
       }
 
+      if (hasEmail) {
+        const rawEmail = typeof body.email === 'string' ? body.email.trim() : ''
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
+        if (!currentPassword) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
+          sendJson(res, 400, { error: 'Enter your current password to update your login email.' })
+          return
+        }
+        if (!verifyAccountPassword(accountId, currentPassword)) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
+          console.warn(`Profile email change rejected: reason=invalid_current_password user=${accountId}`)
+          sendJson(res, 403, { error: 'Current password is incorrect.' })
+          return
+        }
+        if (!rawEmail) {
+          profiles[accountId] = {
+            ...profiles[accountId],
+            email: '',
+            updatedAt: Date.now(),
+          }
+          otpStore.delete(accountId)
+        } else {
+          const nextEmail = sanitizeEmail(rawEmail)
+          if (!nextEmail) {
+            profiles[accountId] = prevProfile
+            profiles._settings = prevSettings
+            sendJson(res, 400, { error: 'Enter a valid email address.' })
+            return
+          }
+          const partnerEmail = effectiveEmailOf(partnerId)
+          if (partnerEmail && constantTimeStringEqual(partnerEmail, nextEmail)) {
+            profiles[accountId] = prevProfile
+            profiles._settings = prevSettings
+            sendJson(res, 409, { error: 'That email is already linked to your partner.' })
+            return
+          }
+          profiles[accountId] = {
+            ...profiles[accountId],
+            email: nextEmail,
+            updatedAt: Date.now(),
+          }
+          otpStore.delete(accountId)
+        }
+      }
+
       if (hasName) {
         profiles[accountId] = {
           ...profiles[accountId],
@@ -1341,10 +1629,15 @@ const server = http.createServer(async (req, res) => {
       const newToken = passwordChanged ? createSessionToken(accountId, session.role) : undefined
       broadcastProfiles()
       if (settingsChanged) broadcastSettings()
+      const storedEmail = sanitizeEmail(profiles[accountId].email || '')
+      const defaultEmail = envDefaultEmail(accountId)
       sendJson(res, 200, {
         ok: true,
         user: accountId,
         displayName: profiles[accountId].displayName,
+        email: storedEmail || defaultEmail,
+        emailSource: storedEmail ? 'profile' : defaultEmail ? 'env' : 'none',
+        emailOtpEnabled: gmail.isEnabled(),
         preferences: profiles[accountId].preferences,
         settings: publicSettings(),
         profiles: publicProfiles(),
@@ -2147,6 +2440,7 @@ const schedulerTimer = setInterval(() => {
 
 const heartbeat = setInterval(() => {
   pruneDeadCalls()
+  pruneExpiredOtps()
   for (const client of wss.clients) {
     if (client.isAlive === false) {
       client.terminate()
