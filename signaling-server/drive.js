@@ -29,14 +29,19 @@ export class DriveStorage {
     this.appFolderId = this.configuredFolderId || ''
     this.appFolderPromise = null
     this.mediaFolderId = ''
+    this.mediaFolderPromise = null
     this.watchFolderId = ''
     this.watchFolderPromise = null
     this.userFolderCache = new Map()
     this.folderPromises = new Map()
     this.messagesFileId = ''
+    this.messagesFilePromise = null
     this.profilesFileId = ''
+    this.profilesFilePromise = null
     this.scheduledFileId = ''
+    this.scheduledFilePromise = null
     this.callLogsFileId = ''
+    this.callLogsFilePromise = null
     this.writeQueue = Promise.resolve()
     this.profilesWriteQueue = Promise.resolve()
     this.scheduledWriteQueue = Promise.resolve()
@@ -93,7 +98,7 @@ export class DriveStorage {
     if (parentId) clauses.push(`'${esc(parentId)}' in parents`)
     if (mimeType) clauses.push(`mimeType = '${esc(mimeType)}'`)
     const q = encodeURIComponent(clauses.join(' and '))
-    const res = await this.driveFetch(`${this.apiBase}/files?q=${q}&fields=files(id,name,mimeType)&pageSize=5`)
+    const res = await this.driveFetch(`${this.apiBase}/files?q=${q}&fields=files(id,name,mimeType)&orderBy=createdTime%20asc&pageSize=5`)
     if (!res.ok) throw new Error(`Drive search failed (${res.status})`)
     const data = await res.json()
     return data.files?.[0]?.id || ''
@@ -129,10 +134,15 @@ export class DriveStorage {
 
   async ensureMediaFolder() {
     if (this.mediaFolderId) return this.mediaFolderId
-    const parent = await this.ensureAppFolder()
-    const existing = await this.findFile(MEDIA_FOLDER_NAME, parent, 'application/vnd.google-apps.folder')
-    this.mediaFolderId = existing || await this.createFolder(MEDIA_FOLDER_NAME, parent)
-    return this.mediaFolderId
+    if (!this.mediaFolderPromise) {
+      this.mediaFolderPromise = (async () => {
+        const parent = await this.ensureAppFolder()
+        const existing = await this.findFile(MEDIA_FOLDER_NAME, parent, 'application/vnd.google-apps.folder')
+        this.mediaFolderId = existing || await this.createFolder(MEDIA_FOLDER_NAME, parent)
+        return this.mediaFolderId
+      })().finally(() => { this.mediaFolderPromise = null })
+    }
+    return this.mediaFolderPromise
   }
 
   async ensureWatchFolder() {
@@ -254,38 +264,48 @@ export class DriveStorage {
 
   async ensureMessagesFile() {
     if (this.messagesFileId) return this.messagesFileId
-    const parent = await this.ensureAppFolder()
-    const existing = await this.findFile(MESSAGES_FILE_NAME, parent, '')
-    if (existing) {
-      this.messagesFileId = existing
-      return existing
+    if (!this.messagesFilePromise) {
+      this.messagesFilePromise = (async () => {
+        const parent = await this.ensureAppFolder()
+        const existing = await this.findFile(MESSAGES_FILE_NAME, parent, '')
+        if (existing) {
+          this.messagesFileId = existing
+          return existing
+        }
+        const fileId = await this.uploadMultipart({
+          name: MESSAGES_FILE_NAME,
+          mimeType: 'application/json',
+          parentId: parent,
+          body: Buffer.from('[]', 'utf8'),
+        })
+        this.messagesFileId = fileId
+        return fileId
+      })().finally(() => { this.messagesFilePromise = null })
     }
-    const fileId = await this.uploadMultipart({
-      name: MESSAGES_FILE_NAME,
-      mimeType: 'application/json',
-      parentId: parent,
-      body: Buffer.from('[]', 'utf8'),
-    })
-    this.messagesFileId = fileId
-    return fileId
+    return this.messagesFilePromise
   }
 
   async ensureProfilesFile() {
     if (this.profilesFileId) return this.profilesFileId
-    const parent = await this.ensureAppFolder()
-    const existing = await this.findFile(PROFILES_FILE_NAME, parent, '')
-    if (existing) {
-      this.profilesFileId = existing
-      return existing
+    if (!this.profilesFilePromise) {
+      this.profilesFilePromise = (async () => {
+        const parent = await this.ensureAppFolder()
+        const existing = await this.findFile(PROFILES_FILE_NAME, parent, '')
+        if (existing) {
+          this.profilesFileId = existing
+          return existing
+        }
+        const fileId = await this.uploadMultipart({
+          name: PROFILES_FILE_NAME,
+          mimeType: 'application/json',
+          parentId: parent,
+          body: Buffer.from('{}', 'utf8'),
+        })
+        this.profilesFileId = fileId
+        return fileId
+      })().finally(() => { this.profilesFilePromise = null })
     }
-    const fileId = await this.uploadMultipart({
-      name: PROFILES_FILE_NAME,
-      mimeType: 'application/json',
-      parentId: parent,
-      body: Buffer.from('{}', 'utf8'),
-    })
-    this.profilesFileId = fileId
-    return fileId
+    return this.profilesFilePromise
   }
 
   async loadProfiles() {
@@ -320,20 +340,25 @@ export class DriveStorage {
 
   async ensureScheduledFile() {
     if (this.scheduledFileId) return this.scheduledFileId
-    const parent = await this.ensureAppFolder()
-    const existing = await this.findFile(SCHEDULED_FILE_NAME, parent, '')
-    if (existing) {
-      this.scheduledFileId = existing
-      return existing
+    if (!this.scheduledFilePromise) {
+      this.scheduledFilePromise = (async () => {
+        const parent = await this.ensureAppFolder()
+        const existing = await this.findFile(SCHEDULED_FILE_NAME, parent, '')
+        if (existing) {
+          this.scheduledFileId = existing
+          return existing
+        }
+        const fileId = await this.uploadMultipart({
+          name: SCHEDULED_FILE_NAME,
+          mimeType: 'application/json',
+          parentId: parent,
+          body: Buffer.from('[]', 'utf8'),
+        })
+        this.scheduledFileId = fileId
+        return fileId
+      })().finally(() => { this.scheduledFilePromise = null })
     }
-    const fileId = await this.uploadMultipart({
-      name: SCHEDULED_FILE_NAME,
-      mimeType: 'application/json',
-      parentId: parent,
-      body: Buffer.from('[]', 'utf8'),
-    })
-    this.scheduledFileId = fileId
-    return fileId
+    return this.scheduledFilePromise
   }
 
   async loadScheduledMessages() {
@@ -368,20 +393,25 @@ export class DriveStorage {
 
   async ensureCallLogsFile() {
     if (this.callLogsFileId) return this.callLogsFileId
-    const parent = await this.ensureAppFolder()
-    const existing = await this.findFile(CALL_LOGS_FILE_NAME, parent, '')
-    if (existing) {
-      this.callLogsFileId = existing
-      return existing
+    if (!this.callLogsFilePromise) {
+      this.callLogsFilePromise = (async () => {
+        const parent = await this.ensureAppFolder()
+        const existing = await this.findFile(CALL_LOGS_FILE_NAME, parent, '')
+        if (existing) {
+          this.callLogsFileId = existing
+          return existing
+        }
+        const fileId = await this.uploadMultipart({
+          name: CALL_LOGS_FILE_NAME,
+          mimeType: 'application/json',
+          parentId: parent,
+          body: Buffer.from('[]', 'utf8'),
+        })
+        this.callLogsFileId = fileId
+        return fileId
+      })().finally(() => { this.callLogsFilePromise = null })
     }
-    const fileId = await this.uploadMultipart({
-      name: CALL_LOGS_FILE_NAME,
-      mimeType: 'application/json',
-      parentId: parent,
-      body: Buffer.from('[]', 'utf8'),
-    })
-    this.callLogsFileId = fileId
-    return fileId
+    return this.callLogsFilePromise
   }
 
   async loadCallLogs() {
