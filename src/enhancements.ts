@@ -584,6 +584,61 @@ function makeEmojiStickerUrl(emoji: string, bg: string, label: string): string {
 
 export type CuratedSticker = { id: string; pack: 'penguins' | 'hearts' | 'cozy'; name: string; dataUrl: string }
 
+const MSG_CHIME_KEY = 'pengiverse-msg-chime'
+
+export function loadMessageChimeEnabled(): boolean {
+  try { return localStorage.getItem(MSG_CHIME_KEY) !== 'off' } catch { return true }
+}
+
+export function saveMessageChimeEnabled(enabled: boolean) {
+  try { localStorage.setItem(MSG_CHIME_KEY, enabled ? 'on' : 'off') } catch { /* ignore */ }
+}
+
+export function playMessageChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    if (ctx.state === 'suspended') ctx.resume().catch(() => undefined)
+    const now = ctx.currentTime
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(660, now)
+    osc.frequency.exponentialRampToValueAtTime(880, now + 0.08)
+    gain.gain.setValueAtTime(0.0001, now)
+    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.018)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22)
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start(now)
+    osc.stop(now + 0.24)
+    window.setTimeout(() => { ctx.close().catch(() => undefined) }, 350)
+  } catch { /* autoplay blocked */ }
+}
+
+export function detectDeviceLabel(): string {
+  try {
+    const ua = navigator.userAgent || ''
+    const isPhone = /iPhone|Android.*Mobile|Windows Phone/i.test(ua)
+    const isTablet = /iPad|Android(?!.*Mobile)|Tablet/i.test(ua)
+    const os = isPhone ? 'Phone'
+      : isTablet ? 'Tablet'
+        : /Mac OS X|Macintosh/i.test(ua) ? 'Mac'
+          : /Windows/i.test(ua) ? 'Windows'
+            : /Linux/i.test(ua) ? 'Linux'
+              : 'Device'
+    const browser = /Edg\//i.test(ua) ? 'Edge'
+      : /Chrome\//i.test(ua) && !/Chromium/i.test(ua) ? 'Chrome'
+        : /Firefox\//i.test(ua) ? 'Firefox'
+          : /Safari\//i.test(ua) && !/Chrome\//i.test(ua) ? 'Safari'
+            : 'Browser'
+    return `${os} · ${browser}`
+  } catch {
+    return 'Browser device'
+  }
+}
+
 export const CURATED_STICKERS: CuratedSticker[] = [
   { id: 'pg-hi', pack: 'penguins', name: 'penguin hi wave', dataUrl: makeEmojiStickerUrl('🐧', '#5b6ef5', 'HI!') },
   { id: 'pg-hug', pack: 'penguins', name: 'penguin hug cozy', dataUrl: makeEmojiStickerUrl('🫂', '#6e5ce6', 'HUG!') },

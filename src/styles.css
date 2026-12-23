@@ -3750,3 +3750,26 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
 }
 :root[data-theme='light'] .otp-link-btn { color: #5647c7; }
 :root[data-theme='light'] .otp-info-note code { background: rgba(20, 24, 40, 0.08); }
+
+/* Active devices list in Account Settings */
+.active-devices-list {
+  display: grid;
+  gap: 6px;
+}
+.active-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12.5px;
+}
+.active-device-row > div { display: grid; gap: 1px; }
+.active-device-row small { font-size: 11px; color: var(--muted); }
+:root[data-theme='light'] .active-device-row {
+  background: #f6f7fb;
+  border-color: rgba(20, 24, 40, 0.1);
+}

@@ -21,6 +21,8 @@ services:
         sync: false
       - key: STORAGE_ENCRYPTION_KEY
         sync: false
+      - key: SESSION_SECRET
+        sync: false
       - key: GMAIL_CLIENT_ID
         sync: false
       - key: GMAIL_CLIENT_SECRET
@@ -32,4 +34,22 @@ services:
       - key: SHYAM_EMAIL
         sync: false
       - key: PENGUIN_EMAIL
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: MAX_MEDIA_UPLOAD_BYTES
+        sync: false
+      - key: MAX_WATCH_UPLOAD_BYTES
+        sync: false
+      - key: TURN_URL
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
         sync: false

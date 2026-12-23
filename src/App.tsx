@@ -29,6 +29,7 @@ import {
   compressImageToBlob,
   dataUrlToBlob,
   deriveVaultPassphraseKey,
+  detectDeviceLabel,
   formatDisappearingLabel,
   formatLastSeen,
   hasSeenChangelog,
@@ -40,11 +41,13 @@ import {
   loadFavorites,
   loadLocalPreferences,
   loadLockSettings,
+  loadMessageChimeEnabled,
   loadRingtoneStyle,
   loadStickers,
   loadVaultPassphrase,
   markChangelogSeen,
   notifyUser,
+  playMessageChime,
   requestNotificationPermission,
   resolveEffectiveTheme,
   saveAudioPrefs,
@@ -53,6 +56,7 @@ import {
   saveFavorites,
   saveLocalPreferences,
   saveLockSettings,
+  saveMessageChimeEnabled,
   saveRingtoneStyle,
   saveStickers,
   saveVaultPassphrase,
@@ -318,7 +322,9 @@ function secureContextError() {
   return 'Secure context required. Open the app over HTTPS or from localhost.'
 }
 
-function getIceServers(): RTCIceServer[] {
+type ActiveSessionInfo = { id: string; deviceLabel: string; connectedAt: number }
+
+function getIceServers(extraServers?: RTCIceServer[]): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -334,6 +340,9 @@ function getIceServers(): RTCIceServer[] {
       ...(turnUsername ? { username: turnUsername } : {}),
       ...(turnCredential ? { credential: turnCredential } : {}),
     })
+  }
+  if (Array.isArray(extraServers) && extraServers.length > 0) {
+    servers.push(...extraServers)
   }
   return servers
 }
@@ -483,6 +492,18 @@ function App() {
   const [watchDriveLoading, setWatchDriveLoading] = useState(false)
   const [watchDriveUploadPct, setWatchDriveUploadPct] = useState<number | null>(null)
   const [watchDriveError, setWatchDriveError] = useState('')
+  const [activeSessions, setActiveSessions] = useState<ActiveSessionInfo[]>([])
+  const [currentSocketId, setCurrentSocketId] = useState('')
+  const [msgChimeEnabled, setMsgChimeEnabled] = useState<boolean>(loadMessageChimeEnabled)
+  const msgChimeEnabledRef = useRef(msgChimeEnabled)
+  msgChimeEnabledRef.current = msgChimeEnabled
+  const [tabUnreadCount, setTabUnreadCount] = useState(0)
+  const tabVisibleRef = useRef(tabVisible)
+  tabVisibleRef.current = tabVisible
+  const serverIceServersRef = useRef<RTCIceServer[]>([])
+  const streamTokenCacheRef = useRef<Map<string, string>>(new Map())
+  const fetchingStreamTokenRef = useRef<Set<string>>(new Set())
+  const [streamTokenVersion, setStreamTokenVersion] = useState(0)
   const [showDoodle, setShowDoodle] = useState(false)
   const [showGames, setShowGames] = useState(false)
   const [gameState, setGameState] = useState<GameState>({ board: Array(9).fill(''), turn: 'Shyam', scores: { Shyam: 0, Penguin: 0 } })
@@ -657,6 +678,14 @@ function App() {
 
   // Auto-fetch Watch_Together videos whenever Watch Together opens
   useEffect(() => {
+    document.title = tabUnreadCount > 0 ? `(${tabUnreadCount}) PengiVerse` : 'PengiVerse'
+  }, [tabUnreadCount])
+
+  useEffect(() => {
+    if (tabVisible) setTabUnreadCount(0)
+  }, [tabVisible])
+
+  useEffect(() => {
     if (!showWatch || !driveEnabled || !sessionTokenRef.current || !apiBaseRef.current) return
     setWatchDriveLoading(true)
     setWatchDriveError('')
@@ -664,7 +693,12 @@ function App() {
       .then(async r => {
         const d = await r.json().catch(() => ({}))
         if (!r.ok) throw new Error(d?.error || 'Could not load Watch_Together videos')
-        if (Array.isArray(d?.videos)) setWatchDriveVideos(d.videos)
+        if (Array.isArray(d?.videos)) {
+          for (const v of d.videos) {
+            if (v?.id && v?.streamToken) streamTokenCacheRef.current.set(v.id, v.streamToken)
+          }
+          setWatchDriveVideos(d.videos)
+        }
       })
       .catch(err => setWatchDriveError(err instanceof Error ? err.message : 'Could not load Watch_Together videos'))
       .finally(() => setWatchDriveLoading(false))
@@ -969,6 +1003,10 @@ function App() {
         retriedDecryptIdsRef.current.delete(message.id)
         if (callActiveRef.current && !callChatOpenRef.current) setCallUnreadCount(c => c + 1)
         if (!shouldFollowRef.current) setScrollUnread(c => c + 1)
+        if (!tabVisibleRef.current || !document.hasFocus()) {
+          setTabUnreadCount(c => c + 1)
+          if (msgChimeEnabledRef.current) playMessageChime()
+        }
         notifyUser(message.from, text, 'pengiverse-msg')
         return 'ok'
       } catch {
@@ -1232,10 +1270,11 @@ function App() {
           }
         }, 25000)
         const myTz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || '' } catch { return '' } })()
+        const deviceLabel = detectDeviceLabel()
         if (passwordRef.current) {
-          currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current, timezone: myTz }))
+          currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, password: passwordRef.current, timezone: myTz, deviceLabel }))
         } else if (sessionTokenRef.current) {
-          currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, token: sessionTokenRef.current, timezone: myTz }))
+          currentSocket.send(JSON.stringify({ type: 'register', user: usernameValue, token: sessionTokenRef.current, timezone: myTz, deviceLabel }))
         } else {
           disposed = true
           clearSession()
@@ -1259,6 +1298,9 @@ function App() {
           setDeliveryError('')
           setAuthError('')
           setSigningIn(false)
+          if (typeof message.socketId === 'string') setCurrentSocketId(message.socketId)
+          if (Array.isArray(message.sessions)) setActiveSessions(message.sessions)
+          if (Array.isArray(message.iceServers)) serverIceServersRef.current = message.iceServers
           const resolvedRole: Role = message.role === 'Administrator' || message.role === 'Standard User'
             ? message.role
             : ACCOUNTS[canonicalUser].role
@@ -1392,6 +1434,10 @@ function App() {
           return
         }
         if (message.type === 'pong') return
+        if (message.type === 'sessions_updated' && Array.isArray(message.sessions)) {
+          setActiveSessions(message.sessions)
+          return
+        }
         if (message.type === 'profile_updated') {
           const serverProfiles = extractProfileNames(message.profiles)
           if (serverProfiles) setProfiles(serverProfiles)
@@ -1527,7 +1573,11 @@ function App() {
           return
         }
         if (message.type === 'message_edit' && message.id && message.payload?.cipher && message.payload?.iv) {
-          const decKey = message.encScheme === 'vault' ? storageKeyRef.current : keyRef.current
+          const decKey = message.encScheme === 'passphrase'
+            ? vaultPassphraseKeyRef.current
+            : message.encScheme === 'vault'
+              ? storageKeyRef.current
+              : keyRef.current
           if (!decKey) return
           try {
             const nextText = await decryptText(message.payload.cipher, message.payload.iv, decKey)
@@ -1633,6 +1683,10 @@ function App() {
             setMessages(current => current.some(item => item.id === received.id) ? current : [...current, received])
             await saveMessage(received)
             if (callActiveRef.current && !callChatOpenRef.current) setCallUnreadCount(c => c + 1)
+            if (!tabVisibleRef.current || !document.hasFocus()) {
+              setTabUnreadCount(c => c + 1)
+              if (msgChimeEnabledRef.current) playMessageChime()
+            }
             notifyUser(message.from, `Sent ${meta.name}`, 'pengiverse-msg')
             if (meta.size <= DRIVE_AUTO_PREVIEW_MAX_BYTES) {
               await fetchAndDecryptDriveMedia(received.id, meta)
@@ -2046,6 +2100,12 @@ function App() {
     setProfileSuccess('')
     setShowProfileSettings(true)
     if (sessionTokenRef.current && apiBaseRef.current) {
+      fetch(`${apiBaseRef.current}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (Array.isArray(d?.sessions)) setActiveSessions(d.sessions) })
+        .catch(() => undefined)
       fetch(`${apiBaseRef.current}/api/profile`, {
         headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
       })
@@ -2238,8 +2298,7 @@ function App() {
           method: 'POST',
           headers: { Authorization: `Bearer ${activeToken}` },
         }).catch(() => undefined)
-      }
-      if (oldSocket?.readyState === WebSocket.OPEN) {
+      } else if (oldSocket?.readyState === WebSocket.OPEN) {
         oldSocket.send(JSON.stringify({ type: 'logout', ...(allDevices ? { allDevices: true } : {}) }))
       }
     }
@@ -2277,6 +2336,11 @@ function App() {
     setWatchDriveVideos([])
     setWatchDriveUploadPct(null)
     setWatchDriveError('')
+    setActiveSessions([])
+    setCurrentSocketId('')
+    setTabUnreadCount(0)
+    streamTokenCacheRef.current.clear()
+    fetchingStreamTokenRef.current.clear()
     setScheduledError('')
     scheduledTextCacheRef.current.clear()
     setShowMediaMenu(false)
@@ -2870,10 +2934,30 @@ function App() {
   }
 
   const resolveWatchUrl = (url: string) => {
+    void streamTokenVersion
     if (!url.startsWith('watch_drive:')) return url
     const fileId = url.slice('watch_drive:'.length)
     if (!fileId || !apiBaseRef.current || !sessionTokenRef.current) return ''
-    return `${apiBaseRef.current}/api/watch/stream/${encodeURIComponent(fileId)}?token=${encodeURIComponent(sessionTokenRef.current)}`
+    const cached = streamTokenCacheRef.current.get(fileId) || watchDriveVideos.find(v => v.id === fileId)?.streamToken
+    if (cached) {
+      return `${apiBaseRef.current}/api/watch/stream/${encodeURIComponent(fileId)}?token=${encodeURIComponent(cached)}`
+    }
+    if (!fetchingStreamTokenRef.current.has(fileId)) {
+      fetchingStreamTokenRef.current.add(fileId)
+      fetch(`${apiBaseRef.current}/api/watch/stream-token/${encodeURIComponent(fileId)}`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+        .then(r => r.ok ? r.json() : null)
+        .then(d => {
+          if (d?.streamToken) {
+            streamTokenCacheRef.current.set(fileId, d.streamToken)
+            setStreamTokenVersion(v => v + 1)
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => fetchingStreamTokenRef.current.delete(fileId))
+    }
+    return ''
   }
 
   const refreshWatchVideos = async () => {
@@ -2886,7 +2970,11 @@ function App() {
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data?.error || 'Could not load Watch_Together videos')
-      setWatchDriveVideos(Array.isArray(data?.videos) ? data.videos : [])
+      const list = Array.isArray(data?.videos) ? data.videos : []
+      for (const v of list) {
+        if (v?.id && v?.streamToken) streamTokenCacheRef.current.set(v.id, v.streamToken)
+      }
+      setWatchDriveVideos(list)
     } catch (err) {
       setWatchDriveError(err instanceof Error ? err.message : 'Could not load Watch_Together videos')
     } finally {
@@ -2914,6 +3002,9 @@ function App() {
       let parsed: any = null
       try { parsed = JSON.parse(xhr.responseText || '{}') } catch { /* ignore */ }
       if (xhr.status >= 200 && xhr.status < 300 && parsed?.video) {
+        if (parsed.video.id && parsed.video.streamToken) {
+          streamTokenCacheRef.current.set(parsed.video.id, parsed.video.streamToken)
+        }
         setWatchDriveVideos(prev => [parsed.video, ...prev.filter(v => v.id !== parsed.video.id)])
       } else {
         setWatchDriveError(parsed?.error || `Upload failed (${xhr.status})`)
@@ -3299,6 +3390,25 @@ function App() {
     }
   }
 
+  const handleClearLocalCache = async () => {
+    if (!window.confirm('Clear cached messages and media on this device? (Messages synced to Google Drive will reload on reconnect.)')) return
+    try {
+      Object.values(mediaUrlsRef.current).forEach(url => URL.revokeObjectURL(url))
+      mediaUrlsRef.current = {}
+      setMediaUrls({})
+      setMessages([])
+      await new Promise<void>(resolve => {
+        const req = indexedDB.deleteDatabase(DB_NAME)
+        req.onsuccess = () => resolve()
+        req.onerror = () => resolve()
+        req.onblocked = () => resolve()
+      })
+      setProfileSuccess('Local browser cache cleared on this device.')
+    } catch {
+      setProfileError('Could not clear local cache.')
+    }
+  }
+
   const handleRevokeOtherDevices = async () => {
     if (!user || !sessionTokenRef.current || !apiBaseRef.current) return
     try {
@@ -3358,6 +3468,12 @@ function App() {
     const next = { ...preferences, ...patch }
     setPreferences(next)
     if (sessionTokenRef.current && apiBaseRef.current) {
+      fetch(`${apiBaseRef.current}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+      })
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (Array.isArray(d?.sessions)) setActiveSessions(d.sessions) })
+        .catch(() => undefined)
       fetch(`${apiBaseRef.current}/api/profile`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${sessionTokenRef.current}`, 'Content-Type': 'application/json' },
@@ -3837,7 +3953,7 @@ function App() {
       streamRef.current = stream
       setLocalStream(stream)
 
-      const peer = new RTCPeerConnection({ iceServers: getIceServers() })
+      const peer = new RTCPeerConnection({ iceServers: getIceServers(serverIceServersRef.current) })
       stream.getTracks().forEach(track => peer.addTrack(track, stream))
 
       const videoSender = peer.getSenders().find(s => s.track?.kind === 'video')
@@ -5634,6 +5750,36 @@ function App() {
                   >
                     {pushStatus === 'subscribed' ? <><Bell size={15} /> Background Web Push enabled</> : notifState === 'granted' ? <><Bell size={15} /> Browser alerts enabled</> : notifState === 'denied' ? <><BellOff size={15} /> Blocked in browser settings</> : notifState === 'unsupported' ? 'Not supported in this browser' : <><Bell size={15} /> Enable alerts &amp; Web Push</>}
                   </button>
+                  <label className="check-row" style={{ marginTop: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={msgChimeEnabled}
+                      onChange={e => {
+                        setMsgChimeEnabled(e.target.checked)
+                        saveMessageChimeEnabled(e.target.checked)
+                      }}
+                    />
+                    Play subtle chime for background messages
+                  </label>
+                </div>
+                <div className="setting-group">
+                  <label>Active Devices ({activeSessions.length || 1})</label>
+                  <div className="active-devices-list">
+                    {activeSessions.length === 0 ? (
+                      <div className="active-device-row">
+                        <span>{detectDeviceLabel()}</span>
+                        <span className="date-badge">This device</span>
+                      </div>
+                    ) : activeSessions.map(sess => (
+                      <div key={sess.id} className="active-device-row">
+                        <div>
+                          <strong>{sess.deviceLabel}</strong>
+                          <small>Connected {new Date(sess.connectedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small>
+                        </div>
+                        {sess.id === currentSocketId && <span className="date-badge">This device</span>}
+                      </div>
+                    ))}
+                  </div>
                 </div>
                 <div className="profile-divider" />
                 <div className="account-actions-row">
@@ -5644,6 +5790,9 @@ function App() {
                     <Download size={14} /> Full backup
                   </button>
                 </div>
+                <button type="button" className="secondary-button" onClick={handleClearLocalCache} style={{ width: '100%' }}>
+                  <Trash2 size={14} /> Clear local cache on this device
+                </button>
               </div>
             </div>
           </div>

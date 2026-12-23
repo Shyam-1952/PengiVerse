@@ -788,6 +788,81 @@ const verifySessionToken = token => {
   }
 }
 
+const STREAM_TOKEN_TTL_MS = 2 * 60 * 60 * 1000
+
+const createStreamToken = (username, fileId) => {
+  const payload = Buffer.from(JSON.stringify({
+    purpose: 'watch_stream',
+    user: username,
+    fileId,
+    exp: Date.now() + STREAM_TOKEN_TTL_MS,
+  })).toString('base64url')
+  const signature = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url')
+  return `${payload}.${signature}`
+}
+
+const verifyStreamToken = (token, expectedFileId) => {
+  if (typeof token !== 'string' || !expectedFileId) return null
+  const parts = token.split('.')
+  if (parts.length !== 2) return null
+  const [payload, signature] = parts
+  const expected = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url')
+  const sigBuf = Buffer.from(signature)
+  const expBuf = Buffer.from(expected)
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+    if (
+      !parsed ||
+      parsed.purpose !== 'watch_stream' ||
+      !accounts[parsed.user] ||
+      parsed.fileId !== expectedFileId ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) return null
+    return { user: parsed.user, role: accounts[parsed.user].role }
+  } catch {
+    return null
+  }
+}
+
+const publicTurnServers = () => {
+  const rawUrls = (process.env.TURN_URL || '').split(',').map(s => s.trim()).filter(Boolean)
+  if (!rawUrls.length) return []
+  const username = (process.env.TURN_USERNAME || '').trim()
+  const credential = (process.env.TURN_CREDENTIAL || '').trim()
+  return rawUrls.map(url => ({
+    urls: url,
+    ...(username ? { username } : {}),
+    ...(credential ? { credential } : {}),
+  }))
+}
+
+const sanitizeDeviceLabel = raw => {
+  if (typeof raw !== 'string') return 'Unknown device'
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48)
+  return cleaned || 'Browser device'
+}
+
+const publicSessionsForUser = username => {
+  const set = users.get(username)
+  if (!set) return []
+  const out = []
+  for (const s of set) {
+    if (s.readyState !== 1) continue
+    out.push({
+      id: s.socketId,
+      deviceLabel: s.deviceLabel || 'Browser device',
+      connectedAt: s.connectedAt || Date.now(),
+    })
+  }
+  return out.sort((a, b) => b.connectedAt - a.connectedAt)
+}
+
+const broadcastSessions = username => {
+  sendToUser(username, { type: 'sessions_updated', sessions: publicSessionsForUser(username) })
+}
+
 const setCorsHeaders = (req, res) => {
   const origin = req.headers.origin
   if (origin && isAllowedOrigin(origin)) {
@@ -1018,10 +1093,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     const isWatchStream = req.method === 'GET' && pathname.startsWith('/api/watch/stream/')
+    const watchStreamFileId = isWatchStream
+      ? (() => { try { return sanitizeMediaId(decodeURIComponent(pathname.slice('/api/watch/stream/'.length))) } catch { return '' } })()
+      : ''
     const queryToken = isWatchStream ? parsedUrl.searchParams.get('token') : ''
-    const session = authenticateHttp(req) || (queryToken ? verifySessionToken(queryToken) : null)
+    const session = authenticateHttp(req) || (queryToken && watchStreamFileId ? verifyStreamToken(queryToken, watchStreamFileId) : null)
     if (!session) {
       sendJson(res, 401, { error: 'Unauthorized' })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/sessions') {
+      sendJson(res, 200, { sessions: publicSessionsForUser(session.user) })
       return
     }
 
@@ -1036,11 +1119,27 @@ const server = http.createServer(async (req, res) => {
         return
       }
       try {
-        const videos = await drive.listWatchVideos()
+        const rawVideos = await drive.listWatchVideos()
+        const videos = rawVideos.map(v => ({
+          ...v,
+          streamToken: createStreamToken(session.user, v.id),
+        }))
         sendJson(res, 200, { enabled: true, folder: 'PengiVerse/Watch_Together', videos })
       } catch (err) {
         sendJson(res, 502, { error: err.message || 'Failed to list Watch_Together videos' })
       }
+      return
+    }
+
+    if (req.method === 'GET' && pathname.startsWith('/api/watch/stream-token/')) {
+      let fileId
+      try {
+        fileId = sanitizeMediaId(decodeURIComponent(pathname.slice('/api/watch/stream-token/'.length)))
+      } catch {
+        sendJson(res, 400, { error: 'Invalid video id' })
+        return
+      }
+      sendJson(res, 200, { id: fileId, streamToken: createStreamToken(session.user, fileId), expiresInSec: Math.round(STREAM_TOKEN_TTL_MS / 1000) })
       return
     }
 
@@ -1054,13 +1153,14 @@ const server = http.createServer(async (req, res) => {
         tempFile = await streamRequestToTempFile(req, MAX_WATCH_UPLOAD_BYTES)
         const rawName = parsedUrl.searchParams.get('name') || 'video.mp4'
         const rawMime = parsedUrl.searchParams.get('mimeType') || req.headers['content-type'] || 'video/mp4'
-        const video = await drive.uploadWatchVideoFromFile({
+        const uploaded = await drive.uploadWatchVideoFromFile({
           fileName: rawName,
           mimeType: rawMime,
           filePath: tempFile.filePath,
           totalSize: tempFile.totalSize,
           uploader: session.user,
         })
+        const video = { ...uploaded, streamToken: createStreamToken(session.user, uploaded.id) }
         broadcastAll({ type: 'watch_library_updated' })
         sendJson(res, 200, { ok: true, video })
       } catch (err) {
@@ -1787,6 +1887,8 @@ wss.on('connection', socket => {
         cleanupSocketFromCalls(socket, user)
       }
       user = accountId
+      socket.deviceLabel = sanitizeDeviceLabel(message.deviceLabel)
+      socket.connectedAt = Date.now()
       const wasOnline = isUserOnline(user)
       addUserSocket(user, socket)
       profiles[user].lastSeenAt = Date.now()
@@ -1795,10 +1897,12 @@ wss.on('connection', socket => {
       }
       saveLocalProfiles()
       const token = createSessionToken(user, account.role)
+      const turnServers = publicTurnServers()
       send(socket, {
         type: 'registered',
         user,
         socketId: socket.socketId,
+        sessions: publicSessionsForUser(user),
         displayName: profiles[user].displayName,
         preferences: profiles[user].preferences,
         settings: publicSettings(),
@@ -1808,9 +1912,11 @@ wss.on('connection', socket => {
         token,
         driveEnabled: drive.isEnabled(),
         pushEnabled,
+        ...(turnServers.length ? { iceServers: turnServers } : {}),
         profilePersistence: drive.isEnabled() ? 'drive' : 'session',
         ...(drive.isEnabled() ? { storageKey: storageKeyBase64 } : {}),
       })
+      broadcastSessions(user)
       const partner = partnerOf(user)
       send(socket, {
         type: 'presence',
@@ -2084,10 +2190,18 @@ wss.on('connection', socket => {
     if (message.type === 'message_delete') {
       if (typeof message.id !== 'string' || !message.id) return
       if (drive.isEnabled()) {
+        let shouldDeleteMedia = false
         drive.mutateMessage(message.id, item => {
           if (item.from !== user) return null
+          if (item.kind === 'drive_file') shouldDeleteMedia = true
           return { ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() }
-        }).catch(err => console.error('Drive delete save failed:', err.message))
+        })
+          .then(() => {
+            if (shouldDeleteMedia) {
+              return drive.deleteMedia(message.id).catch(err => console.error('Drive media blob cleanup failed:', err.message))
+            }
+          })
+          .catch(err => console.error('Drive delete save failed:', err.message))
       }
       sendToUser(partnerOf(user), { type: 'message_delete', from: user, id: message.id })
       return
@@ -2364,6 +2478,7 @@ wss.on('connection', socket => {
     if (!user) return
     removeUserSocket(user, socket)
     cleanupSocketFromCalls(socket, user)
+    broadcastSessions(user)
     if (!isUserOnline(user)) {
       profiles[user].lastSeenAt = Date.now()
       saveLocalProfiles()
@@ -2375,6 +2490,7 @@ wss.on('connection', socket => {
     if (!user) return
     removeUserSocket(user, socket)
     cleanupSocketFromCalls(socket, user)
+    broadcastSessions(user)
     if (!isUserOnline(user)) {
       profiles[user].lastSeenAt = Date.now()
       saveLocalProfiles()

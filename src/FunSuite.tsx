@@ -109,7 +109,7 @@ function loadYouTubeIframeApi(): Promise<any> {
 }
 
 export type WatchReaction = { id: string; emoji: string }
-export type WatchDriveVideo = { id: string; name: string; mimeType: string; size: number; modifiedTime?: string }
+export type WatchDriveVideo = { id: string; name: string; mimeType: string; size: number; modifiedTime?: string; streamToken?: string }
 const WATCH_REACTIONS = ['😂', '❤️', '😮', '🔥', '👏']
 
 export function WatchTogetherModal({
