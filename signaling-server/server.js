@@ -912,13 +912,9 @@ const server = http.createServer(async (req, res) => {
       }
       const accountId = resolveAccountByEmail(email)
       if (!accountId) {
-        // Generic response prevents email enumeration
-        console.warn(`OTP request ignored: reason=unknown_email ip=${ip}`)
-        sendJson(res, 200, {
-          ok: true,
-          message: 'If that email matches an account, a 6-digit code has been sent.',
-          cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
-          expiresInSec: Math.round(OTP_TTL_MS / 1000),
+        console.warn(`OTP request rejected: reason=unauthorized_email ip=${ip}`)
+        sendJson(res, 403, {
+          error: 'This email is not authorized to sign in to PengiVerse.',
         })
         return
       }
@@ -952,7 +948,7 @@ const server = http.createServer(async (req, res) => {
         })
         sendJson(res, 200, {
           ok: true,
-          message: 'If that email matches an account, a 6-digit code has been sent.',
+          message: 'A 6-digit login code has been sent to your email.',
           cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
           expiresInSec: Math.round(OTP_TTL_MS / 1000),
         })
