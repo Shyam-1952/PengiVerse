@@ -80,6 +80,8 @@ const envDefaultEmail = id => {
   return sanitizeEmail(raw || '')
 }
 
+const isEmailLockedByEnv = id => Boolean(envDefaultEmail(id))
+
 const hashOtpCode = (code, salt) => (
   crypto.createHmac('sha256', sessionSecret).update(`${salt}\0${code}`).digest()
 )
@@ -718,8 +720,9 @@ const sendPushToUser = async (targetUser, payload) => {
 }
 
 const effectiveEmailOf = id => {
-  const stored = sanitizeEmail(profiles[id]?.email || '')
-  return stored || envDefaultEmail(id)
+  const envEmail = envDefaultEmail(id)
+  if (envEmail) return envEmail
+  return sanitizeEmail(profiles[id]?.email || '')
 }
 
 const resolveAccountByEmail = raw => {
@@ -742,7 +745,7 @@ const resolveAccountId = raw => {
   for (const id of ACCOUNT_IDS) {
     if ((profiles[id].displayName || id).trim().toLowerCase() === needle) return id
   }
-  return null
+  return resolveAccountByEmail(needle)
 }
 
 const verifyAccountPassword = (accountId, plain) => {
@@ -1436,14 +1439,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/profile') {
+      const envEmail = envDefaultEmail(session.user)
       const storedEmail = sanitizeEmail(profiles[session.user].email || '')
-      const defaultEmail = envDefaultEmail(session.user)
       sendJson(res, 200, {
         user: session.user,
         role: session.role,
         displayName: profiles[session.user].displayName,
-        email: storedEmail || defaultEmail,
-        emailSource: storedEmail ? 'profile' : defaultEmail ? 'env' : 'none',
+        email: envEmail || storedEmail,
+        emailSource: envEmail ? 'env' : storedEmail ? 'profile' : 'none',
+        emailLocked: Boolean(envEmail),
         emailOtpEnabled: gmail.isEnabled(),
         preferences: profiles[session.user].preferences,
         settings: publicSettings(),
@@ -1560,6 +1564,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (hasEmail) {
+        if (isEmailLockedByEnv(accountId)) {
+          profiles[accountId] = prevProfile
+          profiles._settings = prevSettings
+          sendJson(res, 403, { error: 'Login email is locked to the authorized address by server policy.' })
+          return
+        }
         const rawEmail = typeof body.email === 'string' ? body.email.trim() : ''
         const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
         if (!currentPassword) {
@@ -1629,14 +1639,15 @@ const server = http.createServer(async (req, res) => {
       const newToken = passwordChanged ? createSessionToken(accountId, session.role) : undefined
       broadcastProfiles()
       if (settingsChanged) broadcastSettings()
+      const envEmail = envDefaultEmail(accountId)
       const storedEmail = sanitizeEmail(profiles[accountId].email || '')
-      const defaultEmail = envDefaultEmail(accountId)
       sendJson(res, 200, {
         ok: true,
         user: accountId,
         displayName: profiles[accountId].displayName,
-        email: storedEmail || defaultEmail,
-        emailSource: storedEmail ? 'profile' : defaultEmail ? 'env' : 'none',
+        email: envEmail || storedEmail,
+        emailSource: envEmail ? 'env' : storedEmail ? 'profile' : 'none',
+        emailLocked: Boolean(envEmail),
         emailOtpEnabled: gmail.isEnabled(),
         preferences: profiles[accountId].preferences,
         settings: publicSettings(),

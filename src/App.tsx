@@ -381,6 +381,7 @@ function App() {
   const [otpCooldown, setOtpCooldown] = useState(0)
   const [profileEmail, setProfileEmail] = useState('')
   const [profileEmailSource, setProfileEmailSource] = useState<'profile' | 'env' | 'none'>('none')
+  const [profileEmailLocked, setProfileEmailLocked] = useState(false)
   const [profileEmailPassword, setProfileEmailPassword] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -2055,6 +2056,7 @@ function App() {
           if (data.emailSource === 'profile' || data.emailSource === 'env' || data.emailSource === 'none') {
             setProfileEmailSource(data.emailSource)
           }
+          if (typeof data.emailLocked === 'boolean') setProfileEmailLocked(data.emailLocked)
           if (typeof data.emailOtpEnabled === 'boolean') setEmailOtpEnabled(data.emailOtpEnabled)
         })
         .catch(() => undefined)
@@ -2104,6 +2106,7 @@ function App() {
       if (data.emailSource === 'profile' || data.emailSource === 'env' || data.emailSource === 'none') {
         setProfileEmailSource(data.emailSource)
       }
+      if (typeof data.emailLocked === 'boolean') setProfileEmailLocked(data.emailLocked)
       setProfileEmailPassword('')
       setProfileSuccess(clear ? 'Saved login email removed.' : 'Login email updated for Email OTP sign-in.')
     } catch {
@@ -2308,6 +2311,8 @@ function App() {
     setOtpNotice('')
     setOtpCooldown(0)
     setProfileEmail('')
+    setProfileEmailSource('none')
+    setProfileEmailLocked(false)
     setProfileEmailPassword('')
     setPendingLogin(null)
     setUsername('')
@@ -5381,42 +5386,48 @@ function App() {
                     value={profileEmail}
                     onChange={e => setProfileEmail(e.target.value)}
                     placeholder="you@gmail.com"
-                    disabled={profileBusy}
+                    disabled={profileBusy || profileEmailLocked}
                   />
-                  {profileEmailSource === 'env' && (
+                  {profileEmailLocked ? (
+                    <span className="otp-info-note"><LockKeyhole size={11} className="inline-icon" /> Locked to your authorized email by server policy. No other email can sign in.</span>
+                  ) : profileEmailSource === 'env' ? (
                     <span className="otp-info-note">Using default from Render env var. Saving here overrides it.</span>
-                  )}
+                  ) : null}
                   {emailOtpEnabled === false && (
                     <span className="otp-info-note">Server Gmail sender not configured yet (set <code>GMAIL_REFRESH_TOKEN</code> on Render).</span>
                   )}
                 </div>
-                <div className="setting-group">
-                  <label htmlFor="profile-email-password">Current password (required to change email)</label>
-                  <input
-                    id="profile-email-password"
-                    type="password"
-                    autoComplete="current-password"
-                    value={profileEmailPassword}
-                    onChange={e => setProfileEmailPassword(e.target.value)}
-                    placeholder="Confirm with current password"
-                    disabled={profileBusy}
-                  />
-                </div>
-                <div className="pin-row">
-                  <button className="primary-button compact-button" type="submit" disabled={profileBusy} style={{ flex: 1 }}>
-                    {profileBusy ? 'Saving…' : 'Save email'}
-                  </button>
-                  {profileEmailSource === 'profile' && (
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      disabled={profileBusy}
-                      onClick={e => saveLoginEmail(e, true)}
-                    >
-                      Remove
-                    </button>
-                  )}
-                </div>
+                {!profileEmailLocked && (
+                  <>
+                    <div className="setting-group">
+                      <label htmlFor="profile-email-password">Current password (required to change email)</label>
+                      <input
+                        id="profile-email-password"
+                        type="password"
+                        autoComplete="current-password"
+                        value={profileEmailPassword}
+                        onChange={e => setProfileEmailPassword(e.target.value)}
+                        placeholder="Confirm with current password"
+                        disabled={profileBusy}
+                      />
+                    </div>
+                    <div className="pin-row">
+                      <button className="primary-button compact-button" type="submit" disabled={profileBusy} style={{ flex: 1 }}>
+                        {profileBusy ? 'Saving…' : 'Save email'}
+                      </button>
+                      {profileEmailSource === 'profile' && (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={profileBusy}
+                          onClick={e => saveLoginEmail(e, true)}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
               </form>
 
               <div className="profile-divider" />
