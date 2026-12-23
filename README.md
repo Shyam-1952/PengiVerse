@@ -46,9 +46,30 @@ Set `VITE_SIGNALING_URL=ws://localhost:8080` in `.env` for local development.
   - `VAPID_PUBLIC_KEY`
   - `VAPID_PRIVATE_KEY`
   - `VAPID_SUBJECT` *(e.g. `mailto:you@example.com`)*
-- **Optional CORS & Upload Tuning (Render)**:
+- **Optional CORS, Upload & TURN Tuning (Render)**:
   - `ALLOWED_ORIGINS` *(comma-separated extra origins; `https://shyam-1952.github.io` and `localhost`/`127.0.0.1` are allowed by default)*
   - `MAX_MEDIA_UPLOAD_BYTES` *(defaults to `104857600` = 100 MB)*
+  - `MAX_WATCH_UPLOAD_BYTES` *(defaults to `2147483648` = 2 GB)*
+  - `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` *(optional runtime TURN relay, e.g. Metered Open Relay 20 GB/mo free or Cloudflare Realtime TURN 1 TB/mo free — no frontend rebuild required)*
+
+## Keep Render Free Tier Awake (24/7 Scheduled Messages & Instant Login)
+
+Render Free sleeps after ~15 minutes of inactivity. Pick either free option:
+- **UptimeRobot / cron-job.org (recommended, zero jitter):** ping `https://<your-render-url>/healthz` every **10 minutes**.
+- **GitHub Actions cron:** create `.github/workflows/keep-alive.yml` in the GitHub web UI:
+
+```yaml
+name: Keep Render Awake
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsS --max-time 60 "https://<your-render-url>/healthz" || true
+```
 
 ## Google Drive Token Setup
 

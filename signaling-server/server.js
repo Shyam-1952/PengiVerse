@@ -949,7 +949,13 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/healthz')) {
-    sendJson(res, 200, { ok: true, driveEnabled: drive.isEnabled(), pushEnabled, emailOtpEnabled: gmail.isEnabled() })
+    sendJson(res, 200, {
+      ok: true,
+      driveEnabled: drive.isEnabled(),
+      pushEnabled,
+      emailOtpEnabled: gmail.isEnabled(),
+      turnEnabled: publicTurnServers().length > 0,
+    })
     return
   }
 
