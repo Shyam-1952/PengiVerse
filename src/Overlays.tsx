@@ -10,7 +10,7 @@ export type DriveQuota = {
 
 export type GalleryMessageItem = {
   id: string
-  sender: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
   time: string
   sentAt?: number
   fileMeta: FileMeta
@@ -31,7 +31,7 @@ export function MediaGalleryDrawer({
   mediaUrls: Record<string, string>
   driveEnabled: boolean
   quota: DriveQuota | null
-  senderName: (id: 'Admin' | 'Penguin') => string
+  senderName: (id: 'Shyam' | 'Penguin') => string
   onLoadDrive: (id: string) => void
   onDeleteMedia: (id: string) => void
   onClose: () => void
@@ -172,7 +172,7 @@ export function LockOverlay({
 
 export type CallChatMessage = {
   id: string
-  sender: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
   text: string
   time: string
   isMedia?: boolean
@@ -189,7 +189,7 @@ export function CallChatDrawer({
   onClose,
 }: {
   messages: CallChatMessage[]
-  myId: 'Admin' | 'Penguin'
+  myId: 'Shyam' | 'Penguin'
   partnerName: string
   draft: string
   onDraftChange: (value: string) => void

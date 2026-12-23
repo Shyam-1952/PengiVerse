@@ -6,7 +6,7 @@ export type PlaylistItem = {
   id: string
   title: string
   url: string
-  addedBy: 'Admin' | 'Penguin'
+  addedBy: 'Shyam' | 'Penguin'
 }
 
 export type SpecialDateItem = {
@@ -16,7 +16,7 @@ export type SpecialDateItem = {
   emoji?: string
 }
 
-export type ScorePair = { Admin: number; Penguin: number }
+export type ScorePair = { Shyam: number; Penguin: number }
 
 export type AllGameScores = {
   ttt: ScorePair
@@ -26,10 +26,10 @@ export type AllGameScores = {
 }
 
 export const DEFAULT_GAME_SCORES: AllGameScores = {
-  ttt: { Admin: 0, Penguin: 0 },
-  c4: { Admin: 0, Penguin: 0 },
-  rps: { Admin: 0, Penguin: 0 },
-  memory: { Admin: 0, Penguin: 0 },
+  ttt: { Shyam: 0, Penguin: 0 },
+  c4: { Shyam: 0, Penguin: 0 },
+  rps: { Shyam: 0, Penguin: 0 },
+  memory: { Shyam: 0, Penguin: 0 },
 }
 
 export type SharedSpace = {
@@ -41,7 +41,7 @@ export type SharedSpace = {
 
 export type StarredSummary = {
   id: string
-  sender: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
   text: string
   time: string
   isMedia?: boolean
@@ -52,7 +52,7 @@ export type MemorySummary = {
   name: string
   url: string
   kind: 'image' | 'video'
-  sender: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
   sentAt: number
 }
 
@@ -103,7 +103,7 @@ export function SpaceDrawer({
   saving: boolean
   starredItems: StarredSummary[]
   memories: MemorySummary[]
-  senderName: (id: 'Admin' | 'Penguin') => string
+  senderName: (id: 'Shyam' | 'Penguin') => string
   onSave: (next: SharedSpace) => void
   onJumpToMessage: (id: string) => void
   onForwardStarred: (text: string) => void
@@ -299,7 +299,7 @@ export function SpaceDrawer({
                   <span className="date-emoji">🏆</span>
                   <div className="date-info">
                     <strong>{label}</strong>
-                    <span>{senderName('Admin')}: {scores[key].Admin} · {senderName('Penguin')}: {scores[key].Penguin}</span>
+                    <span>{senderName('Shyam')}: {scores[key].Shyam} · {senderName('Penguin')}: {scores[key].Penguin}</span>
                   </div>
                 </div>
               ))}

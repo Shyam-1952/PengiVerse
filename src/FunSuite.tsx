@@ -703,19 +703,19 @@ export const WOULD_YOU_RATHER_PROMPTS = [
 
 export type GameState = {
   board: ('X' | 'O' | '')[]
-  turn: 'Admin' | 'Penguin'
-  scores: { Admin: number; Penguin: number }
+  turn: 'Shyam' | 'Penguin'
+  scores: { Shyam: number; Penguin: number }
 }
 
 export type Connect4State = {
   board: ('R' | 'Y' | '')[] // 6 rows * 7 cols = 42
-  turn: 'Admin' | 'Penguin'
+  turn: 'Shyam' | 'Penguin'
 }
 
 export type RpsChoice = 'rock' | 'paper' | 'scissors' | ''
 export type RpsState = {
-  choices: { Admin: RpsChoice; Penguin: RpsChoice }
-  roundWinner: 'Admin' | 'Penguin' | 'draw' | null
+  choices: { Shyam: RpsChoice; Penguin: RpsChoice }
+  roundWinner: 'Shyam' | 'Penguin' | 'draw' | null
 }
 
 export const MEMORY_EMOJIS = ['🐧', '💜', '🌙', '☕', '🎬', '🎧', '🍓', '✨']
@@ -723,8 +723,8 @@ export type MemoryGameState = {
   deck: string[] // 16 cards
   flipped: number[]
   matched: number[]
-  turn: 'Admin' | 'Penguin'
-  pairs: { Admin: number; Penguin: number }
+  turn: 'Shyam' | 'Penguin'
+  pairs: { Shyam: number; Penguin: number }
 }
 
 export function createShuffledMemoryDeck(): string[] {
@@ -765,10 +765,10 @@ export function getConnect4Winner(board: ('R' | 'Y' | '')[]): 'R' | 'Y' | 'draw'
   return board.every(Boolean) ? 'draw' : null
 }
 
-export function getRpsWinner(a: RpsChoice, b: RpsChoice): 'Admin' | 'Penguin' | 'draw' | null {
+export function getRpsWinner(a: RpsChoice, b: RpsChoice): 'Shyam' | 'Penguin' | 'draw' | null {
   if (!a || !b) return null
   if (a === b) return 'draw'
-  if ((a === 'rock' && b === 'scissors') || (a === 'paper' && b === 'rock') || (a === 'scissors' && b === 'paper')) return 'Admin'
+  if ((a === 'rock' && b === 'scissors') || (a === 'paper' && b === 'rock') || (a === 'scissors' && b === 'paper')) return 'Shyam'
   return 'Penguin'
 }
 
@@ -794,7 +794,7 @@ export function MiniGamesModal({
   onSendPrompt,
   onClose,
 }: {
-  myId: 'Admin' | 'Penguin'
+  myId: 'Shyam' | 'Penguin'
   partnerName: string
   myName: string
   allScores: AllGameScores
@@ -818,16 +818,16 @@ export function MiniGamesModal({
   const [tab, setTab] = useState<'ttt' | 'c4' | 'rps' | 'memory' | 'trivia' | 'prompts'>('ttt')
   const [triviaIdx, setTriviaIdx] = useState(0)
   const winner = getWinner(game.board)
-  const myMark = myId === 'Admin' ? 'X' : 'O'
+  const myMark = myId === 'Shyam' ? 'X' : 'O'
   const canPlay = !winner && game.turn === myId
   const c4Winner = getConnect4Winner(c4.board)
   const canC4 = !c4Winner && c4.turn === myId
   const myRps = rps.choices[myId]
-  const partnerId = myId === 'Admin' ? 'Penguin' : 'Admin'
+  const partnerId = myId === 'Shyam' ? 'Penguin' : 'Shyam'
   const partnerRps = rps.choices[partnerId]
   const memDone = memory.matched.length === memory.deck.length
   const prompt = WOULD_YOU_RATHER_PROMPTS[promptIdx % WOULD_YOU_RATHER_PROMPTS.length]
-  const nameOf = (id: 'Admin' | 'Penguin') => id === myId ? myName : partnerName
+  const nameOf = (id: 'Shyam' | 'Penguin') => id === myId ? myName : partnerName
 
   useEffect(() => {
     if ((winner && winner !== 'draw') || (c4Winner && c4Winner !== 'draw') || (rps.roundWinner && rps.roundWinner !== 'draw')) {
@@ -855,7 +855,7 @@ export function MiniGamesModal({
           {tab === 'ttt' && (
             <>
               <div className="game-scoreboard">
-                <span><strong>{nameOf('Admin')} (X):</strong> {allScores.ttt.Admin}</span>
+                <span><strong>{nameOf('Shyam')} (X):</strong> {allScores.ttt.Shyam}</span>
                 <span><strong>{nameOf('Penguin')} (O):</strong> {allScores.ttt.Penguin}</span>
               </div>
               <p className="profile-storage-note">
@@ -881,11 +881,11 @@ export function MiniGamesModal({
           {tab === 'c4' && (
             <>
               <div className="game-scoreboard">
-                <span><strong>{nameOf('Admin')} (🔴):</strong> {allScores.c4.Admin}</span>
+                <span><strong>{nameOf('Shyam')} (🔴):</strong> {allScores.c4.Shyam}</span>
                 <span><strong>{nameOf('Penguin')} (🟡):</strong> {allScores.c4.Penguin}</span>
               </div>
               <p className="profile-storage-note">
-                {c4Winner === 'draw' ? "It's a draw!" : c4Winner ? `${nameOf(c4Winner === 'R' ? 'Admin' : 'Penguin')} wins!` : canC4 ? 'Tap a column to drop' : `Waiting for ${partnerName}…`}
+                {c4Winner === 'draw' ? "It's a draw!" : c4Winner ? `${nameOf(c4Winner === 'R' ? 'Shyam' : 'Penguin')} wins!` : canC4 ? 'Tap a column to drop' : `Waiting for ${partnerName}…`}
               </p>
               <div className="c4-grid">
                 {Array.from({ length: 6 }).map((_, r) =>
@@ -911,7 +911,7 @@ export function MiniGamesModal({
           {tab === 'rps' && (
             <>
               <div className="game-scoreboard">
-                <span><strong>{nameOf('Admin')}:</strong> {allScores.rps.Admin}</span>
+                <span><strong>{nameOf('Shyam')}:</strong> {allScores.rps.Shyam}</span>
                 <span><strong>{nameOf('Penguin')}:</strong> {allScores.rps.Penguin}</span>
               </div>
               <p className="profile-storage-note">
@@ -941,7 +941,7 @@ export function MiniGamesModal({
               </div>
               {rps.roundWinner && (
                 <div className="game-scoreboard">
-                  <span>{nameOf('Admin')}: {rps.choices.Admin || '—'}</span>
+                  <span>{nameOf('Shyam')}: {rps.choices.Shyam || '—'}</span>
                   <span>{nameOf('Penguin')}: {rps.choices.Penguin || '—'}</span>
                 </div>
               )}
@@ -952,14 +952,14 @@ export function MiniGamesModal({
           {tab === 'memory' && (
             <>
               <div className="game-scoreboard">
-                <span><strong>{nameOf('Admin')}:</strong> {memory.pairs.Admin} (W: {allScores.memory.Admin})</span>
+                <span><strong>{nameOf('Shyam')}:</strong> {memory.pairs.Shyam} (W: {allScores.memory.Shyam})</span>
                 <span><strong>{nameOf('Penguin')}:</strong> {memory.pairs.Penguin} (W: {allScores.memory.Penguin})</span>
               </div>
               <p className="profile-storage-note">
                 {memDone
-                  ? memory.pairs.Admin === memory.pairs.Penguin
+                  ? memory.pairs.Shyam === memory.pairs.Penguin
                     ? "It's a tie!"
-                    : `${nameOf(memory.pairs.Admin > memory.pairs.Penguin ? 'Admin' : 'Penguin')} wins!`
+                    : `${nameOf(memory.pairs.Shyam > memory.pairs.Penguin ? 'Shyam' : 'Penguin')} wins!`
                   : memory.turn === myId ? 'Your turn — flip two cards' : `Waiting for ${partnerName}…`}
               </p>
               <div className="memory-grid">

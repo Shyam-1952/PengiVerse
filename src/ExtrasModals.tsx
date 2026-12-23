@@ -6,7 +6,7 @@ export type PollPayload = {
   kind: 'poll'
   question: string
   options: string[]
-  votes: Record<string, 'Admin' | 'Penguin' | string[]>
+  votes: Record<string, 'Shyam' | 'Penguin' | string[]>
 }
 
 export const POLL_PREFIX = '__PV_POLL__:'
@@ -41,7 +41,7 @@ export function PollBubbleCard({
   onVote,
 }: {
   poll: { question: string; options: string[]; votes: Record<string, string[]> }
-  myId: 'Admin' | 'Penguin'
+  myId: 'Shyam' | 'Penguin'
   onVote: (optionIndex: number) => void
 }) {
   const totalVotes = Object.values(poll.votes).reduce((sum, list) => sum + list.length, 0)

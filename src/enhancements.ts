@@ -4,7 +4,7 @@ export type ReactionMap = Record<string, string[]>
 
 export type ReplyRef = {
   id: string
-  sender: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
   preview: string
   isMedia?: boolean
 }
@@ -387,7 +387,7 @@ export function isExpiredMessage(expiresAt?: number, now = Date.now()): boolean 
 
 export type PinnedMessageRef = {
   id: string
-  sender: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
   preview: string
   isMedia?: boolean
   pinnedAt: number

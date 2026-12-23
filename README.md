@@ -2,7 +2,7 @@
 
 **Tagline:** Just You. Just Me. Just Us.
 
-Private, encrypted communication platform for exactly two users (**Admin** and **Penguin**), with custom display names, Google Drive sync, PWA installability, and WebRTC audio/video calling.
+Private, encrypted communication platform for exactly two users (**Shyam** and **Penguin**), with custom display names, Google Drive sync, PWA installability, and WebRTC audio/video calling.
 
 ## Features
 
@@ -10,7 +10,7 @@ Private, encrypted communication platform for exactly two users (**Admin** and *
 - **Encrypted Messaging**: AES-GCM 256-bit encryption (automatic ECDH/Drive vault or optional **zero-knowledge vault passphrase** kept strictly in your browser). Includes typing indicators, real read receipts, reply-to quotes, emoji reactions, edit/delete own messages, pinned message bar, message search, disappearing messages (`Off / 24h / 7d`), and history pagination.
 - **Shared Google Drive Sync & Storage Manager**: Single-copy encrypted storage inside `PengiVerse/<Sender>/Sent/` (halves quota usage vs duplicating), streaming resumable uploads for large files, Drive quota bar, and delete-from-Drive directly inside the **Media Gallery**.
 - **Our Space**: Shared notes/to-do list and special-date countdowns synced live between both users.
-- **WebRTC Audio/Video Calls**: Screen sharing, camera/mic/speaker device switching, speaking-level glow ring, draggable local PiP preview, automatic tab-switch Picture-in-Picture, network-switch stabilization banner, incoming call ringtone (with mute), in-call chat drawer, fullscreen, and Admin-only local canvas call recording.
+- **WebRTC Audio/Video Calls**: Screen sharing, camera/mic/speaker device switching, speaking-level glow ring, draggable local PiP preview, automatic tab-switch Picture-in-Picture, network-switch stabilization banner, incoming call ringtone (with mute), in-call chat drawer, fullscreen, and Shyam-only local canvas call recording.
 - **PWA, Notifications & Privacy**: Installable web app manifest + service worker, browser alerts, optional closed-tab Web Push (`VAPID_*` keys on Render), custom accent colors & wallpapers, quick lock / idle auto-lock with optional PIN, and dark/light themes.
 
 ## Local Development
@@ -25,7 +25,7 @@ Start the signaling server in another terminal:
 ```bash
 cd signaling-server
 npm install
-ADMIN_PASSWORD="your-admin-password" PENGUIN_PASSWORD="your-penguin-password" npm start
+SHYAM_PASSWORD="your-shyam-password" PENGUIN_PASSWORD="your-penguin-password" npm start
 ```
 
 Set `VITE_SIGNALING_URL=ws://localhost:8080` in `.env` for local development.
@@ -34,7 +34,7 @@ Set `VITE_SIGNALING_URL=ws://localhost:8080` in `.env` for local development.
 
 - **Frontend (GitHub Pages)**: Deployed automatically via `.github/workflows/deploy-pages.yml` using the repository variable `VITE_SIGNALING_URL` (`wss://...`).
 - **Signaling Server (Render)**: Defined in `render.yaml`. Required environment variables:
-  - `ADMIN_PASSWORD`
+  - `SHYAM_PASSWORD`
   - `PENGUIN_PASSWORD`
 - **Optional Google Drive Environment Variables (Render)**:
   - `GOOGLE_DRIVE_CLIENT_ID`
@@ -70,7 +70,7 @@ Works on Render's free tier because it sends via the **Gmail API over HTTPS (por
    - `GMAIL_CLIENT_SECRET` *(separate from Drive; optional if reusing `GOOGLE_DRIVE_CLIENT_SECRET`)*
    - `GMAIL_REFRESH_TOKEN` *(printed by the script)*
    - `GMAIL_FROM` *(optional, e.g. `PengiVerse <you@gmail.com>`)*
-   - `ADMIN_EMAIL` / `PENGUIN_EMAIL` *(optional defaults — users can also set/change their login email in Account Settings)*
+   - `SHYAM_EMAIL` / `PENGUIN_EMAIL` *(optional defaults — users can also set/change their login email in Account Settings)*
 
 ## Build
 

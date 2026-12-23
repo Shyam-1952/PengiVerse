@@ -40,19 +40,19 @@ const LOCAL_PROFILES_PATH = process.env.LOCAL_PROFILES_PATH || path.join(__dirna
 const LOCAL_SCHEDULED_PATH = process.env.LOCAL_SCHEDULED_PATH || path.join(__dirname, 'data', 'scheduled.json')
 
 const port = Number(process.env.PORT || 8080)
-if (!process.env.ADMIN_PASSWORD || !process.env.PENGUIN_PASSWORD) {
-  throw new Error('Set ADMIN_PASSWORD and PENGUIN_PASSWORD in the signaling server environment before starting.')
+if (!process.env.SHYAM_PASSWORD || !process.env.PENGUIN_PASSWORD) {
+  throw new Error('Set SHYAM_PASSWORD and PENGUIN_PASSWORD in the signaling server environment before starting.')
 }
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_MEDIA_UPLOAD_BYTES = Number(process.env.MAX_MEDIA_UPLOAD_BYTES || 100 * 1024 * 1024)
 const MAX_WATCH_UPLOAD_BYTES = Number(process.env.MAX_WATCH_UPLOAD_BYTES || 2 * 1024 * 1024 * 1024)
 const sessionSecret = crypto
   .createHash('sha256')
-  .update(process.env.SESSION_SECRET || `${process.env.ADMIN_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
+  .update(process.env.SESSION_SECRET || `${process.env.SHYAM_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
   .digest()
 const storageKeyBase64 = crypto
   .createHash('sha256')
-  .update(process.env.STORAGE_ENCRYPTION_KEY || `pengiverse-storage\0${process.env.ADMIN_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
+  .update(process.env.STORAGE_ENCRYPTION_KEY || `pengiverse-storage\0${process.env.SHYAM_PASSWORD}\0${process.env.PENGUIN_PASSWORD}`)
   .digest('base64')
 const drive = new DriveStorage()
 const gmail = new GmailSender()
@@ -76,7 +76,7 @@ const sanitizeEmail = raw => {
 }
 
 const envDefaultEmail = id => {
-  const raw = id === 'Admin' ? process.env.ADMIN_EMAIL : process.env.PENGUIN_EMAIL
+  const raw = id === 'Shyam' ? process.env.SHYAM_EMAIL : process.env.PENGUIN_EMAIL
   return sanitizeEmail(raw || '')
 }
 
@@ -131,10 +131,10 @@ const pruneExpiredOtps = () => {
   }
 }
 const accounts = {
-  Admin: { password: process.env.ADMIN_PASSWORD, role: 'Administrator' },
+  Shyam: { password: process.env.SHYAM_PASSWORD, role: 'Administrator' },
   Penguin: { password: process.env.PENGUIN_PASSWORD, role: 'Standard User' },
 }
-const ACCOUNT_IDS = ['Admin', 'Penguin']
+const ACCOUNT_IDS = ['Shyam', 'Penguin']
 // Multi-device session map: username -> Set<WebSocket>
 const users = new Map()
 // Active call pairings keyed by callId for "first-answer device wins"
@@ -213,8 +213,8 @@ const recordCallLog = ({ id, caller, callee, mode, status, startedAt, answeredAt
     : 0
   const entry = {
     id: entryId,
-    caller: caller === 'Admin' ? 'Admin' : 'Penguin',
-    callee: callee === 'Admin' ? 'Admin' : 'Penguin',
+    caller: caller === 'Shyam' ? 'Shyam' : 'Penguin',
+    callee: callee === 'Shyam' ? 'Shyam' : 'Penguin',
     mode: mode === 'audio' ? 'audio' : 'video',
     status,
     startedAt: finalStarted,
@@ -447,18 +447,18 @@ const sanitizeDisplayName = raw => {
 }
 
 const profiles = {
-  Admin: defaultProfile('Admin'),
+  Shyam: defaultProfile('Shyam'),
   Penguin: defaultProfile('Penguin'),
   _settings: { disappearingMs: 0, pinnedMessage: null },
   _space: { notes: '', dates: [] },
-  _push: { Admin: [], Penguin: [] },
+  _push: { Shyam: [], Penguin: [] },
 }
 
 const sanitizePinnedMessage = raw => {
   if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id) return null
   return {
     id: raw.id.slice(0, 128),
-    sender: raw.sender === 'Admin' ? 'Admin' : 'Penguin',
+    sender: raw.sender === 'Shyam' ? 'Shyam' : 'Penguin',
     preview: String(raw.preview || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 160),
     isMedia: Boolean(raw.isMedia),
     pinnedAt: typeof raw.pinnedAt === 'number' ? raw.pinnedAt : Date.now(),
@@ -466,14 +466,14 @@ const sanitizePinnedMessage = raw => {
 }
 
 const defaultScores = () => ({
-  ttt: { Admin: 0, Penguin: 0 },
-  c4: { Admin: 0, Penguin: 0 },
-  rps: { Admin: 0, Penguin: 0 },
-  memory: { Admin: 0, Penguin: 0 },
+  ttt: { Shyam: 0, Penguin: 0 },
+  c4: { Shyam: 0, Penguin: 0 },
+  rps: { Shyam: 0, Penguin: 0 },
+  memory: { Shyam: 0, Penguin: 0 },
 })
 
 const sanitizeScorePair = raw => ({
-  Admin: Math.max(0, Math.min(99999, Number(raw?.Admin) || 0)),
+  Shyam: Math.max(0, Math.min(99999, Number(raw?.Shyam) || 0)),
   Penguin: Math.max(0, Math.min(99999, Number(raw?.Penguin) || 0)),
 })
 
@@ -486,7 +486,7 @@ const sanitizePlaylist = raw => {
       id: item.id.slice(0, 64),
       title: String(item.title || 'Track').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) || 'Track',
       url: item.url.trim().slice(0, 500),
-      addedBy: item.addedBy === 'Admin' ? 'Admin' : 'Penguin',
+      addedBy: item.addedBy === 'Shyam' ? 'Shyam' : 'Penguin',
     }))
 }
 
@@ -665,14 +665,14 @@ const profilesReady = (async () => {
 })()
 
 const publicProfiles = () => ({
-  Admin: {
-    id: 'Admin',
-    displayName: profiles.Admin.displayName || 'Admin',
-    role: accounts.Admin.role,
-    preferences: profiles.Admin.preferences,
-    mood: profiles.Admin.mood || { emoji: '🟢', label: 'Available', updatedAt: 0 },
-    lastSeenAt: profiles.Admin.lastSeenAt || 0,
-    timezone: profiles.Admin.timezone || '',
+  Shyam: {
+    id: 'Shyam',
+    displayName: profiles.Shyam.displayName || 'Shyam',
+    role: accounts.Shyam.role,
+    preferences: profiles.Shyam.preferences,
+    mood: profiles.Shyam.mood || { emoji: '🟢', label: 'Available', updatedAt: 0 },
+    lastSeenAt: profiles.Shyam.lastSeenAt || 0,
+    timezone: profiles.Shyam.timezone || '',
   },
   Penguin: {
     id: 'Penguin',
@@ -1749,7 +1749,7 @@ const send = (socket, payload) => {
   if (socket?.readyState === 1) socket.send(JSON.stringify(payload))
 }
 
-const partnerOf = username => username === 'Admin' ? 'Penguin' : 'Admin'
+const partnerOf = username => username === 'Shyam' ? 'Penguin' : 'Shyam'
 
 wss.on('connection', socket => {
   let user = null
@@ -2109,8 +2109,8 @@ wss.on('connection', socket => {
       return
     }
 
-    if (['recording_started', 'recording_stopped'].includes(message.type) && user !== 'Admin') {
-      send(socket, { type: 'error', error: 'Recording control is restricted to Admin' })
+    if (['recording_started', 'recording_stopped'].includes(message.type) && user !== 'Shyam') {
+      send(socket, { type: 'error', error: 'Recording control is restricted to Shyam' })
       return
     }
 

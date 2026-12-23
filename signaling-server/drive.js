@@ -186,7 +186,7 @@ export class DriveStorage {
     const folderId = await this.ensureWatchFolder()
     const safeName = String(fileName || 'video.mp4').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').trim() || 'video.mp4'
     const resolvedMime = mimeType && mimeType.includes('/') ? mimeType : 'video/mp4'
-    const appProperties = { pengiverseWatch: '1', uploadedBy: uploader === 'Admin' ? 'Admin' : 'Penguin' }
+    const appProperties = { pengiverseWatch: '1', uploadedBy: uploader === 'Shyam' ? 'Shyam' : 'Penguin' }
 
     let fileId
     if (totalSize > RESUMABLE_THRESHOLD_BYTES) {
@@ -445,7 +445,7 @@ export class DriveStorage {
   }
 
   async ensureUserBoxFolder(user, box) {
-    const safeUser = user === 'Admin' ? 'Admin' : 'Penguin'
+    const safeUser = user === 'Shyam' ? 'Shyam' : 'Penguin'
     const safeBox = box === 'Sent' ? 'Sent' : 'Received'
     const cacheKey = `${safeUser}/${safeBox}`
     if (this.userFolderCache.has(cacheKey)) return this.userFolderCache.get(cacheKey)
@@ -750,7 +750,7 @@ export class DriveStorage {
   async uploadMediaToUserFolders({ id, sender, fileName, bodyBuffer }) {
     if (!this.isEnabled()) throw new Error('Google Drive storage is not configured')
     const safeId = sanitizeMediaId(id)
-    const safeSender = sender === 'Admin' ? 'Admin' : 'Penguin'
+    const safeSender = sender === 'Shyam' ? 'Shyam' : 'Penguin'
     const formattedName = formatDriveFileName(fileName)
 
     // Single-copy storage (saves 50% Drive quota vs copying to both Sent & Received)
@@ -775,7 +775,7 @@ export class DriveStorage {
   async uploadMediaFromFile({ id, sender, fileName, filePath, totalSize }) {
     if (!this.isEnabled()) throw new Error('Google Drive storage is not configured')
     const safeId = sanitizeMediaId(id)
-    const safeSender = sender === 'Admin' ? 'Admin' : 'Penguin'
+    const safeSender = sender === 'Shyam' ? 'Shyam' : 'Penguin'
     const formattedName = formatDriveFileName(fileName)
     const sentFolderId = await this.ensureUserBoxFolder(safeSender, 'Sent')
 

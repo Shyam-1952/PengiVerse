@@ -79,7 +79,7 @@ const server = http.createServer(async (req, res) => {
       console.log('\nAdd these environment variables in Render (pengiverse-signaling -> Environment):')
       console.log(`GMAIL_REFRESH_TOKEN=${data.refresh_token}`)
       console.log('# Optional defaults (users can also set/change their email in Account Settings):')
-      console.log('# ADMIN_EMAIL=admin@gmail.com')
+      console.log('# SHYAM_EMAIL=shyam@gmail.com')
       console.log('# PENGUIN_EMAIL=penguin@gmail.com')
       console.log('# GMAIL_FROM=PengiVerse <sender@gmail.com>\n')
     }

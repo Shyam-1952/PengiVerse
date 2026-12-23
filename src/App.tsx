@@ -119,30 +119,30 @@ import {
 const DRIVE_AUTO_PREVIEW_MAX_BYTES = 10 * 1024 * 1024
 
 type Role = 'Administrator' | 'Standard User'
-type AccountId = 'Admin' | 'Penguin'
+type AccountId = 'Shyam' | 'Penguin'
 type User = { username: AccountId; role: Role }
 type ProfileMap = Record<AccountId, string>
 
 const DEFAULT_PROFILES: ProfileMap = {
-  Admin: 'Admin',
+  Shyam: 'Shyam',
   Penguin: 'Penguin',
 }
 
 function extractProfileNames(raw: unknown): ProfileMap | null {
   if (!raw || typeof raw !== 'object') return null
   const record = raw as Record<string, { displayName?: unknown }>
-  const adminName = typeof record.Admin?.displayName === 'string' && record.Admin.displayName.trim()
-    ? record.Admin.displayName.trim()
-    : 'Admin'
+  const shyamName = typeof record.Shyam?.displayName === 'string' && record.Shyam.displayName.trim()
+    ? record.Shyam.displayName.trim()
+    : 'Shyam'
   const penguinName = typeof record.Penguin?.displayName === 'string' && record.Penguin.displayName.trim()
     ? record.Penguin.displayName.trim()
     : 'Penguin'
-  return { Admin: adminName, Penguin: penguinName }
+  return { Shyam: shyamName, Penguin: penguinName }
 }
 type Message = {
   id: string
-  sender: 'Admin' | 'Penguin'
-  senderId?: 'Admin' | 'Penguin'
+  sender: 'Shyam' | 'Penguin'
+  senderId?: 'Shyam' | 'Penguin'
   text: string
   time: string
   sentAt?: number
@@ -166,22 +166,22 @@ type Message = {
   expiresAt?: number
 }
 
-const ACCOUNTS: Record<'Admin' | 'Penguin', { role: Role }> = {
-  Admin: { role: 'Administrator' },
+const ACCOUNTS: Record<'Shyam' | 'Penguin', { role: Role }> = {
+  Shyam: { role: 'Administrator' },
   Penguin: { role: 'Standard User' },
 }
 
 const DB_NAME = 'liquidcomm-local'
 const SESSION_STORAGE_KEY = 'pengiverse-session'
 
-type SavedSession = { username: 'Admin' | 'Penguin'; role: Role; token: string }
+type SavedSession = { username: 'Shyam' | 'Penguin'; role: Role; token: string }
 
 function loadSavedSession(): SavedSession | null {
   try {
     const raw = localStorage.getItem(SESSION_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<SavedSession>
-    if ((parsed.username === 'Admin' || parsed.username === 'Penguin') && typeof parsed.token === 'string' && parsed.token) {
+    if ((parsed.username === 'Shyam' || parsed.username === 'Penguin') && typeof parsed.token === 'string' && parsed.token) {
       return { username: parsed.username, role: ACCOUNTS[parsed.username].role, token: parsed.token }
     }
     return null
@@ -338,8 +338,8 @@ function getIceServers(): RTCIceServer[] {
   return servers
 }
 
-function partnerOfUser(username: 'Admin' | 'Penguin'): 'Admin' | 'Penguin' {
-  return username === 'Admin' ? 'Penguin' : 'Admin'
+function partnerOfUser(username: 'Shyam' | 'Penguin'): 'Shyam' | 'Penguin' {
+  return username === 'Shyam' ? 'Penguin' : 'Shyam'
 }
 
 function keyFingerprint(jwk: JsonWebKey | undefined): string {
@@ -347,9 +347,9 @@ function keyFingerprint(jwk: JsonWebKey | undefined): string {
   return `${jwk.x}.${jwk.y}`
 }
 
-function normalizeUsername(raw: string): 'Admin' | 'Penguin' | null {
+function normalizeUsername(raw: string): 'Shyam' | 'Penguin' | null {
   const lower = raw.trim().toLowerCase()
-  if (lower === 'admin') return 'Admin'
+  if (lower === 'shyam') return 'Shyam'
   if (lower === 'penguin') return 'Penguin'
   return null
 }
@@ -414,7 +414,7 @@ function App() {
   const [space, setSpace] = useState<SharedSpace>({ notes: '', dates: [], scores: DEFAULT_GAME_SCORES })
   const [spaceSaving, setSpaceSaving] = useState(false)
   const [moods, setMoods] = useState<Record<AccountId, UserMood>>({
-    Admin: { emoji: '🟢', label: 'Available' },
+    Shyam: { emoji: '🟢', label: 'Available' },
     Penguin: { emoji: '🟢', label: 'Available' },
   })
   const [showMoodPicker, setShowMoodPicker] = useState(false)
@@ -450,9 +450,9 @@ function App() {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
   const [wsReconnecting, setWsReconnecting] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
-  const [c4State, setC4State] = useState<Connect4State>({ board: Array(42).fill(''), turn: 'Admin' })
-  const [rpsState, setRpsState] = useState<RpsState>({ choices: { Admin: '', Penguin: '' }, roundWinner: null })
-  const [memoryState, setMemoryState] = useState<MemoryGameState>(() => ({ deck: createShuffledMemoryDeck(), flipped: [], matched: [], turn: 'Admin', pairs: { Admin: 0, Penguin: 0 } }))
+  const [c4State, setC4State] = useState<Connect4State>({ board: Array(42).fill(''), turn: 'Shyam' })
+  const [rpsState, setRpsState] = useState<RpsState>({ choices: { Shyam: '', Penguin: '' }, roundWinner: null })
+  const [memoryState, setMemoryState] = useState<MemoryGameState>(() => ({ deck: createShuffledMemoryDeck(), flipped: [], matched: [], turn: 'Shyam', pairs: { Shyam: 0, Penguin: 0 } }))
   const pendingOutboxRef = useRef<{ id: string; text: string; sentAt: number; replyTo?: ReplyRef; expiresAt?: number; time: string }[]>([])
   const [pinnedMessage, setPinnedMessage] = useState<PinnedMessageRef | null>(null)
   const [renderWakeState, setRenderWakeState] = useState<'idle' | 'waking' | 'ready'>('idle')
@@ -485,7 +485,7 @@ function App() {
   const [watchDriveError, setWatchDriveError] = useState('')
   const [showDoodle, setShowDoodle] = useState(false)
   const [showGames, setShowGames] = useState(false)
-  const [gameState, setGameState] = useState<GameState>({ board: Array(9).fill(''), turn: 'Admin', scores: { Admin: 0, Penguin: 0 } })
+  const [gameState, setGameState] = useState<GameState>({ board: Array(9).fill(''), turn: 'Shyam', scores: { Shyam: 0, Penguin: 0 } })
   const [promptIdx, setPromptIdx] = useState(0)
   const [scrollUnread, setScrollUnread] = useState(0)
   const shouldFollowRef = useRef(true)
@@ -521,7 +521,7 @@ function App() {
   const downloadingMediaRef = useRef<Set<string>>(new Set())
   const incomingFilesRef = useRef<Map<string, {
     meta: FileMeta
-    sender: 'Admin' | 'Penguin'
+    sender: 'Shyam' | 'Penguin'
     time: string
     sentAt: number
     chunks: (Uint8Array | null)[]
@@ -891,7 +891,7 @@ function App() {
   useEffect(() => {
     if (!activeUsername) return
     const usernameValue = activeUsername
-    let partnerName: AccountId = normalizeUsername(usernameValue) === 'Penguin' ? 'Admin' : 'Penguin'
+    let partnerName: AccountId = normalizeUsername(usernameValue) === 'Penguin' ? 'Shyam' : 'Penguin'
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let disposed = false
@@ -1169,7 +1169,7 @@ function App() {
       if (!raw || typeof raw !== 'object') return
       const r = raw as Record<string, { mood?: UserMood; lastSeenAt?: number; timezone?: string }>
       setMoods(prev => ({
-        Admin: r.Admin?.mood?.label ? r.Admin.mood : prev.Admin,
+        Shyam: r.Shyam?.mood?.label ? r.Shyam.mood : prev.Shyam,
         Penguin: r.Penguin?.mood?.label ? r.Penguin.mood : prev.Penguin,
       }))
       const pEntry = r[partnerName]
@@ -1251,9 +1251,9 @@ function App() {
         try { message = JSON.parse(event.data) } catch { return }
 
         if (message.type === 'registered') {
-          const canonicalUser: AccountId = message.user === 'Admin' || message.user === 'Penguin'
+          const canonicalUser: AccountId = message.user === 'Shyam' || message.user === 'Penguin'
             ? message.user
-            : normalizeUsername(usernameValue) ?? 'Admin'
+            : normalizeUsername(usernameValue) ?? 'Shyam'
           partnerName = partnerOfUser(canonicalUser)
           setConnectionStatus('Connected')
           setDeliveryError('')
@@ -1470,26 +1470,26 @@ function App() {
           if (message.action === 'move' && Array.isArray(message.board)) {
             setGameState({
               board: message.board,
-              turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin',
-              scores: message.scores || { Admin: 0, Penguin: 0 },
+              turn: message.turn === 'Penguin' ? 'Penguin' : 'Shyam',
+              scores: message.scores || { Shyam: 0, Penguin: 0 },
             })
           } else if (message.action === 'reset') {
             setGameState(prev => ({
               board: Array(9).fill(''),
-              turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin',
+              turn: message.turn === 'Penguin' ? 'Penguin' : 'Shyam',
               scores: prev.scores,
             }))
           } else if (message.action === 'prompt' && typeof message.promptIdx === 'number') {
             setPromptIdx(message.promptIdx)
           } else if (message.action === 'c4' && Array.isArray(message.board)) {
-            setC4State({ board: message.board, turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin' })
+            setC4State({ board: message.board, turn: message.turn === 'Penguin' ? 'Penguin' : 'Shyam' })
           } else if (message.action === 'c4_reset') {
-            setC4State({ board: Array(42).fill(''), turn: message.turn === 'Penguin' ? 'Penguin' : 'Admin' })
+            setC4State({ board: Array(42).fill(''), turn: message.turn === 'Penguin' ? 'Penguin' : 'Shyam' })
           } else if (message.action === 'rps' && message.choices) {
-            const c = message.choices as { Admin: RpsChoice; Penguin: RpsChoice }
-            setRpsState({ choices: c, roundWinner: getRpsWinner(c.Admin, c.Penguin) })
+            const c = message.choices as { Shyam: RpsChoice; Penguin: RpsChoice }
+            setRpsState({ choices: c, roundWinner: getRpsWinner(c.Shyam, c.Penguin) })
           } else if (message.action === 'rps_reset') {
-            setRpsState({ choices: { Admin: '', Penguin: '' }, roundWinner: null })
+            setRpsState({ choices: { Shyam: '', Penguin: '' }, roundWinner: null })
           } else if (message.action === 'memory' && message.memory) {
             setMemoryState(message.memory)
           } else if (message.action === 'memory_reset' && message.memory) {
@@ -1618,8 +1618,8 @@ function App() {
             const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as FileMeta
             const received: Message = {
               id: message.id,
-              sender: message.from as 'Admin' | 'Penguin',
-              senderId: message.from as 'Admin' | 'Penguin',
+              sender: message.from as 'Shyam' | 'Penguin',
+              senderId: message.from as 'Shyam' | 'Penguin',
               text: meta.name || 'file',
               time: message.time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
               sentAt: message.sentAt ?? Date.now(),
@@ -1680,7 +1680,7 @@ function App() {
                 fileCount: meta.fileCount,
                 totalChunks,
               },
-              sender: message.from as 'Admin' | 'Penguin',
+              sender: message.from as 'Shyam' | 'Penguin',
               time: message.time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
               sentAt: message.sentAt ?? Date.now(),
               chunks: new Array<Uint8Array | null>(totalChunks).fill(null),
@@ -2013,7 +2013,7 @@ function App() {
         body: JSON.stringify({ email: cleanEmail, code: cleanCode }),
       })
       const data = await res.json().catch(() => ({}))
-      if (!res.ok || !data.token || (data.user !== 'Admin' && data.user !== 'Penguin')) {
+      if (!res.ok || !data.token || (data.user !== 'Shyam' && data.user !== 'Penguin')) {
         setAuthError(data.error || 'Invalid or expired code.')
         return
       }
@@ -3162,20 +3162,20 @@ function App() {
     if (!user) return
     const winner = getWinner(gameState.board)
     if (winner || gameState.turn !== user.username || gameState.board[index]) return
-    const mark: 'X' | 'O' = user.username === 'Admin' ? 'X' : 'O'
+    const mark: 'X' | 'O' = user.username === 'Shyam' ? 'X' : 'O'
     const nextBoard = [...gameState.board]
     nextBoard[index] = mark
     const nextWinner = getWinner(nextBoard)
     const nextScores = { ...gameState.scores }
     if (nextWinner === 'X') {
-      nextScores.Admin += 1
-      bumpGameScore('ttt', 'Admin')
+      nextScores.Shyam += 1
+      bumpGameScore('ttt', 'Shyam')
     }
     if (nextWinner === 'O') {
       nextScores.Penguin += 1
       bumpGameScore('ttt', 'Penguin')
     }
-    const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
+    const nextTurn: AccountId = user.username === 'Shyam' ? 'Penguin' : 'Shyam'
     const next: GameState = { board: nextBoard, turn: nextTurn, scores: nextScores }
     setGameState(next)
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
@@ -3192,11 +3192,11 @@ function App() {
     }
     if (targetRow === -1) return
     const nextBoard = [...c4State.board]
-    nextBoard[targetRow * 7 + col] = user.username === 'Admin' ? 'R' : 'Y'
+    nextBoard[targetRow * 7 + col] = user.username === 'Shyam' ? 'R' : 'Y'
     const w = getConnect4Winner(nextBoard)
-    if (w === 'R') bumpGameScore('c4', 'Admin')
+    if (w === 'R') bumpGameScore('c4', 'Shyam')
     if (w === 'Y') bumpGameScore('c4', 'Penguin')
-    const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
+    const nextTurn: AccountId = user.username === 'Shyam' ? 'Penguin' : 'Shyam'
     setC4State({ board: nextBoard, turn: nextTurn })
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'c4', board: nextBoard, turn: nextTurn }))
@@ -3205,7 +3205,7 @@ function App() {
 
   const handleC4Reset = () => {
     if (!user) return
-    const nextTurn: AccountId = c4State.turn === 'Admin' ? 'Penguin' : 'Admin'
+    const nextTurn: AccountId = c4State.turn === 'Shyam' ? 'Penguin' : 'Shyam'
     setC4State({ board: Array(42).fill(''), turn: nextTurn })
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'c4_reset', turn: nextTurn }))
@@ -3215,8 +3215,8 @@ function App() {
   const handleRpsPick = (choice: Exclude<RpsChoice, ''>) => {
     if (!user || rpsState.roundWinner) return
     const nextChoices = { ...rpsState.choices, [user.username]: choice }
-    const rw = getRpsWinner(nextChoices.Admin, nextChoices.Penguin)
-    if (rw === 'Admin' || rw === 'Penguin') bumpGameScore('rps', rw)
+    const rw = getRpsWinner(nextChoices.Shyam, nextChoices.Penguin)
+    if (rw === 'Shyam' || rw === 'Penguin') bumpGameScore('rps', rw)
     setRpsState({ choices: nextChoices, roundWinner: rw })
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'rps', choices: nextChoices }))
@@ -3225,7 +3225,7 @@ function App() {
 
   const handleRpsReset = () => {
     if (!user) return
-    setRpsState({ choices: { Admin: '', Penguin: '' }, roundWinner: null })
+    setRpsState({ choices: { Shyam: '', Penguin: '' }, roundWinner: null })
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'rps_reset' }))
     }
@@ -3248,8 +3248,8 @@ function App() {
       const nextMatched = [...memoryState.matched, a, b]
       const nextPairs = { ...memoryState.pairs, [user.username]: memoryState.pairs[user.username] + 1 }
       if (nextMatched.length === memoryState.deck.length) {
-        if (nextPairs.Admin > nextPairs.Penguin) bumpGameScore('memory', 'Admin')
-        else if (nextPairs.Penguin > nextPairs.Admin) bumpGameScore('memory', 'Penguin')
+        if (nextPairs.Shyam > nextPairs.Penguin) bumpGameScore('memory', 'Shyam')
+        else if (nextPairs.Penguin > nextPairs.Shyam) bumpGameScore('memory', 'Penguin')
       }
       const next: MemoryGameState = { ...memoryState, flipped: [], matched: nextMatched, pairs: nextPairs }
       setMemoryState(next)
@@ -3263,7 +3263,7 @@ function App() {
         signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory', memory: showing }))
       }
       window.setTimeout(() => {
-        const nextTurn: AccountId = user.username === 'Admin' ? 'Penguin' : 'Admin'
+        const nextTurn: AccountId = user.username === 'Shyam' ? 'Penguin' : 'Shyam'
         const resetFlip: MemoryGameState = { ...showing, flipped: [], turn: nextTurn }
         setMemoryState(resetFlip)
         if (signalingRef.current?.readyState === WebSocket.OPEN) {
@@ -3275,7 +3275,7 @@ function App() {
 
   const handleMemoryReset = () => {
     if (!user) return
-    const next: MemoryGameState = { deck: createShuffledMemoryDeck(), flipped: [], matched: [], turn: 'Admin', pairs: { Admin: 0, Penguin: 0 } }
+    const next: MemoryGameState = { deck: createShuffledMemoryDeck(), flipped: [], matched: [], turn: 'Shyam', pairs: { Shyam: 0, Penguin: 0 } }
     setMemoryState(next)
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'memory_reset', memory: next }))
@@ -3284,7 +3284,7 @@ function App() {
 
   const handleGameReset = () => {
     if (!user) return
-    const nextTurn: AccountId = gameState.turn === 'Admin' ? 'Penguin' : 'Admin'
+    const nextTurn: AccountId = gameState.turn === 'Shyam' ? 'Penguin' : 'Shyam'
     setGameState(prev => ({ board: Array(9).fill(''), turn: nextTurn, scores: prev.scores }))
     if (signalingRef.current?.readyState === WebSocket.OPEN) {
       signalingRef.current.send(JSON.stringify({ type: 'game_event', to: partnerOfUser(user.username), action: 'reset', turn: nextTurn }))
@@ -4652,7 +4652,7 @@ function App() {
     )
   }
 
-  const partner = user.username === 'Admin' ? 'Penguin' : 'Admin'
+  const partner = user.username === 'Shyam' ? 'Penguin' : 'Shyam'
   const myDisplayName = profiles[user.username] || user.username
   const partnerDisplayName = profiles[partner] || partner
   const myInitial = (myDisplayName[0] || user.username[0] || 'U').toUpperCase()

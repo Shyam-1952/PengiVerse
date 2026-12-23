@@ -3,8 +3,8 @@ import { Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, RefreshCw, Trash2, Vi
 
 export type CallLogEntry = {
   id: string
-  caller: 'Admin' | 'Penguin'
-  callee: 'Admin' | 'Penguin'
+  caller: 'Shyam' | 'Penguin'
+  callee: 'Shyam' | 'Penguin'
   mode: 'video' | 'audio'
   status: 'completed' | 'missed' | 'declined' | 'busy' | 'cancelled' | 'failed'
   startedAt: number
@@ -50,7 +50,7 @@ export function CallLogModal({
   onClose,
 }: {
   logs: CallLogEntry[]
-  myId: 'Admin' | 'Penguin'
+  myId: 'Shyam' | 'Penguin'
   partnerName: string
   loading: boolean
   error: string
