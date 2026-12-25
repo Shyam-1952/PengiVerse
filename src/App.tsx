@@ -570,6 +570,7 @@ function App() {
   const [ringtoneMuted, setRingtoneMuted] = useState(false)
   const ringtoneStopRef = useRef<(() => void) | null>(null)
   const [callChatOpen, setCallChatOpen] = useState(false)
+  const [showCallMore, setShowCallMore] = useState(false)
   const [callUnreadCount, setCallUnreadCount] = useState(0)
   const callChatOpenRef = useRef(false)
   const callActiveRef = useRef(false)
@@ -907,6 +908,7 @@ function App() {
         setShowWatch(false)
         setShowCameraModal(false)
         setShowCallLogs(false)
+        setShowCallMore(false)
         setShowLogoutModal(false)
         setShowDoodle(false)
         setShowGames(false)
@@ -4374,6 +4376,7 @@ function App() {
     setCallStats({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '', route: '' })
     setLiveMicLevel(0)
     setRemoteMuted(false)
+    setShowCallMore(false)
     setCallSeconds(0)
     if ((window as any).__liquidCommQualityTimer) {
       window.clearInterval((window as any).__liquidCommQualityTimer)
@@ -5226,24 +5229,126 @@ function App() {
               />
             )}
 
+            {showCallMore && (
+              <div className="call-more-backdrop" onClick={() => setShowCallMore(false)}>
+                <div className="call-more-sheet" role="menu" aria-label="More call options" onClick={e => e.stopPropagation()}>
+                  <div className="call-more-handle" />
+                  <div className="call-more-grid">
+                    {callMode === 'video' && (
+                      <button
+                        type="button"
+                        className={callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote ? 'active' : ''}
+                        onClick={() => {
+                          const next = !(callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote)
+                          updateCallQualityPref({ mirrorSelf: next, mirrorRemote: next })
+                        }}
+                      >
+                        <FlipHorizontal2 size={20} />
+                        <span>Mirror {callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote ? 'On' : 'Off'}</span>
+                      </button>
+                    )}
+                    {callMode === 'video' && cameraDevices.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = cameraDevices.find(device => device.deviceId !== selectedCamera) ?? cameraDevices[0]
+                          if (next) switchCamera(next.deviceId)
+                          setShowCallMore(false)
+                        }}
+                      >
+                        <SwitchCamera size={20} />
+                        <span>Flip Cam</span>
+                      </button>
+                    )}
+                    {callMode === 'video' && (
+                      <button
+                        type="button"
+                        className={callQualityPrefs.fitMode === 'cover' ? 'active' : ''}
+                        onClick={() => updateCallQualityPref({ fitMode: callQualityPrefs.fitMode === 'cover' ? 'contain' : 'cover' })}
+                      >
+                        <Scan size={20} />
+                        <span>{callQualityPrefs.fitMode === 'cover' ? 'Fit View' : 'Fill View'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={callChatOpen ? 'active' : ''}
+                      onClick={() => { setShowCallMore(false); setCallChatOpen(v => !v) }}
+                    >
+                      <MessageSquare size={20} />
+                      <span>Chat{callUnreadCount > 0 && !callChatOpen ? ` (${callUnreadCount})` : ''}</span>
+                    </button>
+                    {callMode === 'video' && (
+                      <button
+                        type="button"
+                        className={screenSharing ? 'active' : ''}
+                        onClick={() => { setShowCallMore(false); toggleScreenShare() }}
+                      >
+                        <ScreenShare size={20} />
+                        <span>{screenSharing ? 'Stop Share' : 'Share'}</span>
+                      </button>
+                    )}
+                    {callMode === 'video' && (
+                      <button type="button" onClick={() => { setShowCallMore(false); toggleManualPip() }}>
+                        <PictureInPicture2 size={20} />
+                        <span>PiP</span>
+                      </button>
+                    )}
+                    <button type="button" onClick={() => { setShowCallMore(false); toggleFullscreen() }}>
+                      <Maximize2 size={20} />
+                      <span>Full Screen</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={showDeviceSettings ? 'active' : ''}
+                      onClick={() => { setShowCallMore(false); setShowDeviceSettings(value => !value) }}
+                    >
+                      <Settings2 size={20} />
+                      <span>Settings</span>
+                    </button>
+                    {user.role === 'Administrator' && callMode === 'video' && (
+                      <button
+                        type="button"
+                        className={recording ? 'danger' : ''}
+                        onClick={() => { setShowCallMore(false); recording ? stopRecording() : startRecording() }}
+                      >
+                        <span className="rec-dot-label">{recording ? 'STOP' : 'REC'}</span>
+                        <span>{recording ? 'Stop Rec' : 'Record'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="call-controls">
-              <button aria-label={micEnabled ? 'Mute microphone' : 'Unmute microphone'} title={micEnabled ? 'Mute mic' : 'Unmute mic'} className={micEnabled ? '' : 'off'} onClick={toggleMic}>{micEnabled ? <Mic size={19} /> : <MicOff size={19} />}</button>
-              <button aria-label={remoteMuted ? 'Unmute call audio' : 'Mute call audio'} title={remoteMuted ? 'Unmute speaker' : 'Mute speaker'} className={remoteMuted ? 'off' : ''} onClick={toggleSpeakerMute}>{remoteMuted ? <VolumeX size={19} /> : <Volume2 size={19} />}</button>
-              {callMode === 'audio' && <button aria-label="Switch to video call" title="Upgrade to video" onClick={upgradeCallToVideo}><Video size={19} /></button>}
-              {callMode === 'video' && <button aria-label={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} title={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} className={cameraEnabled ? '' : 'off'} onClick={toggleCamera}>{cameraEnabled ? <Video size={19} /> : <VideoOff size={19} />}</button>}
-              {callMode === 'video' && <button aria-label="Mirror video" title={callQualityPrefs.mirrorSelf || callQualityPrefs.mirrorRemote ? 'Turn off mirror' : 'Mirror video (left = left)'} className={callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote ? 'active' : ''} onClick={() => { const next = !(callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote); updateCallQualityPref({ mirrorSelf: next, mirrorRemote: next }) }}><FlipHorizontal2 size={18} /></button>}
-              <button aria-label="End call" title="End call" className="end-call" onClick={() => endCall()}><PhoneOff size={19} /></button>
-              {callMode === 'video' && cameraDevices.length > 1 && <button aria-label="Switch camera" title="Switch camera" onClick={() => { const next = cameraDevices.find(device => device.deviceId !== selectedCamera) ?? cameraDevices[0]; if (next) switchCamera(next.deviceId) }}><SwitchCamera size={18} /></button>}
-              {callMode === 'video' && <button aria-label={callQualityPrefs.fitMode === 'cover' ? 'Fit full video' : 'Fill screen'} title={callQualityPrefs.fitMode === 'cover' ? 'Fit full video' : 'Fill screen'} className={callQualityPrefs.fitMode === 'cover' ? 'active' : ''} onClick={() => updateCallQualityPref({ fitMode: callQualityPrefs.fitMode === 'cover' ? 'contain' : 'cover' })}><Scan size={18} /></button>}
-              {callMode === 'video' && <button aria-label={screenSharing ? 'Stop screen sharing' : 'Share screen'} title={screenSharing ? 'Stop screen sharing' : 'Share screen'} className={screenSharing ? 'active' : ''} onClick={toggleScreenShare}><ScreenShare size={19} /></button>}
-              <button aria-label="Toggle in-call chat" title="In-call chat" className={`pip-chat-btn${callChatOpen ? ' active' : ''}`} onClick={() => setCallChatOpen(v => !v)}>
+              <button aria-label={micEnabled ? 'Mute microphone' : 'Unmute microphone'} title={micEnabled ? 'Mute mic' : 'Unmute mic'} className={micEnabled ? '' : 'off'} onClick={toggleMic}>{micEnabled ? <Mic size={20} /> : <MicOff size={20} />}</button>
+              <button aria-label={remoteMuted ? 'Unmute call audio' : 'Mute call audio'} title={remoteMuted ? 'Unmute speaker' : 'Mute speaker'} className={remoteMuted ? 'off' : ''} onClick={toggleSpeakerMute}>{remoteMuted ? <VolumeX size={20} /> : <Volume2 size={20} />}</button>
+              {callMode === 'audio' && <button aria-label="Switch to video call" title="Upgrade to video" onClick={upgradeCallToVideo}><Video size={20} /></button>}
+              {callMode === 'video' && <button aria-label={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} title={cameraEnabled ? 'Turn camera off' : 'Turn camera on'} className={cameraEnabled ? '' : 'off'} onClick={toggleCamera}>{cameraEnabled ? <Video size={20} /> : <VideoOff size={20} />}</button>}
+              {callMode === 'video' && <button className={`desktop-call-only${callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote ? ' active' : ''}`} aria-label="Mirror video" title={callQualityPrefs.mirrorSelf || callQualityPrefs.mirrorRemote ? 'Turn off mirror' : 'Mirror video (left = left)'} onClick={() => { const next = !(callQualityPrefs.mirrorSelf && callQualityPrefs.mirrorRemote); updateCallQualityPref({ mirrorSelf: next, mirrorRemote: next }) }}><FlipHorizontal2 size={18} /></button>}
+              <button
+                type="button"
+                aria-label="More call options"
+                title="More options"
+                className={`mobile-call-more-btn${showCallMore ? ' active' : ''}`}
+                onClick={() => setShowCallMore(v => !v)}
+              >
+                <MoreVertical size={20} />
+                {callUnreadCount > 0 && !callChatOpen && <span className="unread-dot">{callUnreadCount}</span>}
+              </button>
+              <button aria-label="End call" title="End call" className="end-call" onClick={() => endCall()}><PhoneOff size={20} /></button>
+              {callMode === 'video' && cameraDevices.length > 1 && <button className="desktop-call-only" aria-label="Switch camera" title="Switch camera" onClick={() => { const next = cameraDevices.find(device => device.deviceId !== selectedCamera) ?? cameraDevices[0]; if (next) switchCamera(next.deviceId) }}><SwitchCamera size={18} /></button>}
+              {callMode === 'video' && <button className={`desktop-call-only${callQualityPrefs.fitMode === 'cover' ? ' active' : ''}`} aria-label={callQualityPrefs.fitMode === 'cover' ? 'Fit full video' : 'Fill screen'} title={callQualityPrefs.fitMode === 'cover' ? 'Fit full video' : 'Fill screen'} onClick={() => updateCallQualityPref({ fitMode: callQualityPrefs.fitMode === 'cover' ? 'contain' : 'cover' })}><Scan size={18} /></button>}
+              {callMode === 'video' && <button className={`desktop-call-only${screenSharing ? ' active' : ''}`} aria-label={screenSharing ? 'Stop screen sharing' : 'Share screen'} title={screenSharing ? 'Stop screen sharing' : 'Share screen'} onClick={toggleScreenShare}><ScreenShare size={19} /></button>}
+              <button aria-label="Toggle in-call chat" title="In-call chat" className={`desktop-call-only pip-chat-btn${callChatOpen ? ' active' : ''}`} onClick={() => setCallChatOpen(v => !v)}>
                 <MessageSquare size={18} />
                 {callUnreadCount > 0 && !callChatOpen && <span className="unread-dot">{callUnreadCount}</span>}
               </button>
-              {callMode === 'video' && <button aria-label="Picture in Picture" title="Picture in Picture" onClick={toggleManualPip}><PictureInPicture2 size={18} /></button>}
-              <button aria-label="Enter full screen" title="Full screen" onClick={toggleFullscreen}><Maximize2 size={18} /></button>
-              <button aria-label="Device settings" title="Device settings" className={showDeviceSettings ? 'active' : ''} onClick={() => setShowDeviceSettings(value => !value)}><Settings2 size={18} /></button>
-              {user.role === 'Administrator' && callMode === 'video' && <button aria-label={recording ? 'Stop recording' : 'Start recording'} title={recording ? 'Stop recording' : 'Start recording'} className={recording ? 'recording' : ''} onClick={() => recording ? stopRecording() : startRecording()}>{recording ? 'STOP' : 'REC'}</button>}
+              {callMode === 'video' && <button className="desktop-call-only" aria-label="Picture in Picture" title="Picture in Picture" onClick={toggleManualPip}><PictureInPicture2 size={18} /></button>}
+              <button className="desktop-call-only" aria-label="Enter full screen" title="Full screen" onClick={toggleFullscreen}><Maximize2 size={18} /></button>
+              <button aria-label="Device settings" title="Device settings" className={`desktop-call-only${showDeviceSettings ? ' active' : ''}`} onClick={() => setShowDeviceSettings(value => !value)}><Settings2 size={18} /></button>
+              {user.role === 'Administrator' && callMode === 'video' && <button aria-label={recording ? 'Stop recording' : 'Start recording'} title={recording ? 'Stop recording' : 'Start recording'} className={`desktop-call-only${recording ? ' recording' : ''}`} onClick={() => recording ? stopRecording() : startRecording()}>{recording ? 'STOP' : 'REC'}</button>}
             </div>
           </section>
         )}
