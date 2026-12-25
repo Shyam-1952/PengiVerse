@@ -504,6 +504,9 @@ function App() {
   const [remoteMuted, setRemoteMuted] = useState(false)
   const remoteMutedRef = useRef(false)
   remoteMutedRef.current = remoteMuted
+  const [partnerMicMuted, setPartnerMicMuted] = useState(false)
+  const micEnabledRef = useRef(micEnabled)
+  micEnabledRef.current = micEnabled
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const swipeStartRef = useRef<{ id: string; x: number; y: number } | null>(null)
   const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null)
@@ -1978,6 +1981,11 @@ function App() {
         if (message.type === 'call_accept') {
           if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           setCallStatus('Connecting…')
+        }
+        if (message.type === 'call_media_state') {
+          if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
+          if (typeof message.micMuted === 'boolean') setPartnerMicMuted(message.micMuted)
+          return
         }
         if (message.type === 'call_busy') {
           if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
@@ -4116,6 +4124,14 @@ function App() {
           setCallStatus('Connected')
           setConnectionStatus('Partner online')
           setConnectionQuality('Good')
+          if (signalingRef.current?.readyState === WebSocket.OPEN) {
+            signalingRef.current.send(JSON.stringify({
+              type: 'call_media_state',
+              to: partnerName,
+              callId: activeCallIdRef.current ?? callId,
+              micMuted: !micEnabledRef.current,
+            }))
+          }
         } else if (state === 'connecting') {
           setCallStatus('Connecting…')
         } else if (state === 'disconnected') {
@@ -4376,6 +4392,7 @@ function App() {
     setCallStats({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '', route: '' })
     setLiveMicLevel(0)
     setRemoteMuted(false)
+    setPartnerMicMuted(false)
     setShowCallMore(false)
     setCallSeconds(0)
     if ((window as any).__liquidCommQualityTimer) {
@@ -4393,6 +4410,15 @@ function App() {
     streamRef.current?.getAudioTracks().forEach(track => { track.enabled = nextEnabled })
     rawAudioStreamRef.current?.getAudioTracks().forEach(track => { track.enabled = nextEnabled })
     setMicEnabled(nextEnabled)
+    const activeUser = userRef.current ?? user
+    if (activeUser && signalingRef.current?.readyState === WebSocket.OPEN) {
+      signalingRef.current.send(JSON.stringify({
+        type: 'call_media_state',
+        to: partnerOfUser(activeUser.username),
+        callId: activeCallIdRef.current ?? undefined,
+        micMuted: !nextEnabled,
+      }))
+    }
   }
 
   const toggleSpeakerMute = () => {
@@ -4518,13 +4544,15 @@ function App() {
     try {
       if (!recordingCanvasRef.current) recordingCanvasRef.current = document.createElement('canvas')
       const canvas = recordingCanvasRef.current
-      canvas.width = 1280
-      canvas.height = 720
+      const W = 1920
+      const H = 1080
+      canvas.width = W
+      canvas.height = H
       const context = canvas.getContext('2d')
       if (!context) throw new Error('Canvas recording is unavailable')
 
       const drawCover = (video: HTMLVideoElement, x: number, y: number, width: number, height: number) => {
-        if (video.readyState < 2) return
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return
         const videoRatio = video.videoWidth / video.videoHeight
         const boxRatio = width / height
         let sx = 0
@@ -4543,24 +4571,24 @@ function App() {
 
       const drawFrame = () => {
         context.fillStyle = '#090a0d'
-        context.fillRect(0, 0, canvas.width, canvas.height)
+        context.fillRect(0, 0, W, H)
 
         const remoteVideoElement = remoteVideo.current
         if (remoteVideoElement && remoteStream && remoteVideoReady) {
-          drawCover(remoteVideoElement, 0, 0, 1280, 720)
+          drawCover(remoteVideoElement, 0, 0, W, H)
         } else {
           context.fillStyle = '#171820'
-          context.fillRect(0, 0, 1280, 720)
+          context.fillRect(0, 0, W, H)
           context.fillStyle = '#f4f5f7'
-          context.font = '600 36px Arial'
+          context.font = '600 48px Arial'
           context.textAlign = 'center'
-          context.fillText(profiles[partner] || partner, 640, 360)
+          context.fillText(profiles[partner] || partner, W / 2, H / 2)
         }
 
-        const pipWidth = 320
-        const pipHeight = 180
-        const pipX = 1280 - pipWidth - 32
-        const pipY = 720 - pipHeight - 32
+        const pipWidth = 384
+        const pipHeight = 216
+        const pipX = W - pipWidth - 40
+        const pipY = H - pipHeight - 40
         context.fillStyle = '#171820'
         context.fillRect(pipX - 4, pipY - 4, pipWidth + 8, pipHeight + 8)
         if (cameraEnabled && callMode === 'video' && localVideo.current?.readyState && localVideo.current.readyState >= 2) {
@@ -4569,7 +4597,7 @@ function App() {
           context.fillStyle = '#20212a'
           context.fillRect(pipX, pipY, pipWidth, pipHeight)
           context.fillStyle = '#f4f5f7'
-          context.font = '600 24px Arial'
+          context.font = '600 28px Arial'
           context.textAlign = 'center'
           context.fillText(profiles[user.username] || user.username, pipX + pipWidth / 2, pipY + pipHeight / 2)
         }
@@ -5126,25 +5154,7 @@ function App() {
         )}
 
         {callActive && (
-          <section className={`call-stage${callQualityPrefs.fitMode === 'cover' ? ' fit-cover' : ''}`} ref={callStageRef} onDoubleClick={toggleFullscreen}>
-            <video
-              ref={remoteVideo}
-              className={[
-                'remote-video',
-                callQualityPrefs.vividVideo ? 'vivid-video' : '',
-                callQualityPrefs.mirrorRemote ? 'mirrored-video' : '',
-              ].filter(Boolean).join(' ')}
-              autoPlay
-              playsInline
-              muted={remoteMuted}
-              onLoadedMetadata={() => setRemoteVideoReady(true)}
-            />
-            {!remoteVideoReady && remoteStream && <div className="video-loading">Waiting for remote video…</div>}
-            {(!remoteStream || callMode === 'audio') && (
-              <div className="remote-placeholder"><div className={`placeholder-avatar${remoteSpeaking ? ' speaking-ring' : ''}`}>{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'HD audio call connected' : 'Waiting for camera'}</span></div>
-            )}
-            {networkNotice && <div className="network-banner">{networkNotice}</div>}
-
+          <section className={`call-stage${callQualityPrefs.fitMode === 'cover' ? ' fit-cover' : ''}`} ref={callStageRef}>
             <div className="call-topbar">
               <div>
                 <span className={`connection-dot ${callStatus === 'Connected' ? 'connected' : ''}`} />
@@ -5172,62 +5182,87 @@ function App() {
                 </button>
               </div>
             </div>
-            {showCallStats && <CallStatsOverlay stats={callStats} onClose={() => setShowCallStats(false)} />}
-            {poorNetworkVideoPrompt && callMode === 'video' && (
-              <div className="poor-net-pill">
-                <span>Slow connection</span>
-                <button type="button" onClick={() => { updateCallQualityPref({ videoPreset: 'smooth' }); setPoorNetworkVideoPrompt(false) }}>
-                  Smooth 480p
-                </button>
-                <button type="button" onClick={() => { streamRef.current?.getVideoTracks().forEach(t => { t.enabled = false }); setCameraEnabled(false); setCallMode('audio'); setPoorNetworkVideoPrompt(false) }}>
-                  Audio only
-                </button>
-              </div>
-            )}
 
-            {recording && user.role === 'Administrator' && (
-              <div className="recording-badge"><span /> REC {Math.floor(recordingDuration / 60).toString().padStart(2, '0')}:{(recordingDuration % 60).toString().padStart(2, '0')}</div>
-            )}
-
-            <div
-              ref={localPreviewRef}
-              className="local-preview draggable-pip"
-              style={pipPos ? { left: pipPos.x, top: pipPos.y, right: 'auto', bottom: 'auto' } : undefined}
-              onPointerDown={handlePipPointerDown}
-              onPointerMove={handlePipPointerMove}
-              onPointerUp={handlePipPointerUp}
-              onPointerCancel={handlePipPointerUp}
-              title="Drag to move preview"
-            >
-              {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? (
-                <video
-                  ref={localVideo}
-                  autoPlay
-                  muted
-                  playsInline
-                  className={[
-                    audioPrefs.privacyBlur ? 'privacy-blur-video' : '',
-                    callQualityPrefs.mirrorSelf && !screenSharing ? 'mirrored-video' : '',
-                    callQualityPrefs.vividVideo ? 'vivid-video' : '',
-                  ].filter(Boolean).join(' ') || undefined}
-                />
-              ) : (
-                <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>
-              )}
-              <div className="local-name">{myDisplayName}</div>
-            </div>
-
-            {callChatOpen && (
-              <CallChatDrawer
-                messages={orderedMessages.map(m => ({ id: m.id, sender: m.sender, text: m.text, time: m.time, isMedia: Boolean(m.fileMeta), deleted: m.deleted }))}
-                myId={user.username}
-                partnerName={partnerDisplayName}
-                draft={draft}
-                onDraftChange={handleDraftChange}
-                onSend={sendMessage}
-                onClose={() => setCallChatOpen(false)}
+            <div className="call-video-area" onDoubleClick={toggleFullscreen}>
+              <video
+                ref={remoteVideo}
+                className={[
+                  'remote-video',
+                  callQualityPrefs.vividVideo ? 'vivid-video' : '',
+                  callQualityPrefs.mirrorRemote ? 'mirrored-video' : '',
+                ].filter(Boolean).join(' ')}
+                autoPlay
+                playsInline
+                muted={remoteMuted}
+                onLoadedMetadata={() => setRemoteVideoReady(true)}
               />
-            )}
+              {!remoteVideoReady && remoteStream && <div className="video-loading">Waiting for remote video…</div>}
+              {(!remoteStream || callMode === 'audio') && (
+                <div className="remote-placeholder"><div className={`placeholder-avatar${remoteSpeaking ? ' speaking-ring' : ''}`}>{partnerInitial}</div><strong>{partnerDisplayName}</strong><span>{callMode === 'audio' ? 'HD audio call connected' : 'Waiting for camera'}</span></div>
+              )}
+              {networkNotice && <div className="network-banner">{networkNotice}</div>}
+              {partnerMicMuted && (
+                <div className="partner-muted-badge" role="status" aria-live="polite">
+                  <MicOff size={14} /> {partnerDisplayName} is muted
+                </div>
+              )}
+              {showCallStats && <CallStatsOverlay stats={callStats} onClose={() => setShowCallStats(false)} />}
+              {poorNetworkVideoPrompt && callMode === 'video' && (
+                <div className="poor-net-pill">
+                  <span>Slow connection</span>
+                  <button type="button" onClick={() => { updateCallQualityPref({ videoPreset: 'smooth' }); setPoorNetworkVideoPrompt(false) }}>
+                    Smooth 480p
+                  </button>
+                  <button type="button" onClick={() => { streamRef.current?.getVideoTracks().forEach(t => { t.enabled = false }); setCameraEnabled(false); setCallMode('audio'); setPoorNetworkVideoPrompt(false) }}>
+                    Audio only
+                  </button>
+                </div>
+              )}
+
+              {recording && user.role === 'Administrator' && (
+                <div className="recording-badge"><span /> REC {Math.floor(recordingDuration / 60).toString().padStart(2, '0')}:{(recordingDuration % 60).toString().padStart(2, '0')}</div>
+              )}
+
+              <div
+                ref={localPreviewRef}
+                className="local-preview draggable-pip"
+                style={pipPos ? { left: pipPos.x, top: pipPos.y, right: 'auto', bottom: 'auto' } : undefined}
+                onPointerDown={handlePipPointerDown}
+                onPointerMove={handlePipPointerMove}
+                onPointerUp={handlePipPointerUp}
+                onPointerCancel={handlePipPointerUp}
+                title="Drag to move preview"
+              >
+                {localStream && (cameraEnabled || screenSharing) && callMode === 'video' ? (
+                  <video
+                    ref={localVideo}
+                    autoPlay
+                    muted
+                    playsInline
+                    className={[
+                      audioPrefs.privacyBlur ? 'privacy-blur-video' : '',
+                      callQualityPrefs.mirrorSelf && !screenSharing ? 'mirrored-video' : '',
+                      callQualityPrefs.vividVideo ? 'vivid-video' : '',
+                    ].filter(Boolean).join(' ') || undefined}
+                  />
+                ) : (
+                  <div className="local-placeholder"><div className={`placeholder-avatar small-placeholder${localSpeaking ? ' speaking-ring' : ''}`}>{myInitial}</div><span>Camera off</span></div>
+                )}
+                <div className="local-name">{myDisplayName}</div>
+              </div>
+
+              {callChatOpen && (
+                <CallChatDrawer
+                  messages={orderedMessages.map(m => ({ id: m.id, sender: m.sender, text: m.text, time: m.time, isMedia: Boolean(m.fileMeta), deleted: m.deleted }))}
+                  myId={user.username}
+                  partnerName={partnerDisplayName}
+                  draft={draft}
+                  onDraftChange={handleDraftChange}
+                  onSend={sendMessage}
+                  onClose={() => setCallChatOpen(false)}
+                />
+              )}
+            </div>
 
             {showCallMore && (
               <div className="call-more-backdrop" onClick={() => setShowCallMore(false)}>

@@ -2493,7 +2493,11 @@ wss.on('connection', (socket, req) => {
       return
     }
 
-    if (['recording_started', 'recording_stopped'].includes(message.type)) {
+    if (['recording_started', 'recording_stopped', 'call_media_state'].includes(message.type)) {
+      if (message.type !== 'call_media_state' && user !== 'Shyam') {
+        send(socket, { type: 'error', error: 'Recording control is restricted to Shyam' })
+        return
+      }
       if (message.to !== partnerOf(user)) return
       const call = findCallForSocket(message.callId, socket, user)
       if (call && call.state === 'answered') {

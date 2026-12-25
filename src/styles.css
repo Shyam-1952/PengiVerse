@@ -3998,3 +3998,117 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
     right: 20px !important;
   }
 }
+
+/* 3-row call stage: top bar ABOVE video, pure unobstructed video frame, controls BELOW video */
+.call-stage {
+  display: flex !important;
+  flex-direction: column !important;
+  background: #07080c !important;
+}
+.call-stage > .call-topbar {
+  position: relative !important;
+  top: auto !important;
+  left: auto !important;
+  right: auto !important;
+  bottom: auto !important;
+  flex: 0 0 auto !important;
+  width: 100% !important;
+  padding: max(10px, env(safe-area-inset-top)) 14px 10px !important;
+  background: #0b0d14 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 0 !important;
+  pointer-events: auto !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+}
+.call-stage > .call-topbar > div {
+  box-shadow: none !important;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  min-height: 32px !important;
+}
+.call-video-area {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  background: #05060a;
+}
+.call-stage > .call-controls {
+  position: relative !important;
+  top: auto !important;
+  left: auto !important;
+  right: auto !important;
+  bottom: auto !important;
+  transform: none !important;
+  flex: 0 0 auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  height: auto !important;
+  padding: 12px 16px max(12px, env(safe-area-inset-bottom)) !important;
+  margin: 0 auto !important;
+  background: #0b0d14 !important;
+  border: 0 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  display: flex !important;
+  justify-content: center !important;
+  align-items: center !important;
+  gap: 10px !important;
+}
+.call-video-area .local-preview {
+  bottom: 14px !important;
+  right: 14px !important;
+}
+.call-video-area .recording-badge {
+  top: 14px !important;
+  right: 14px !important;
+}
+.call-video-area .call-stats-overlay {
+  top: 14px !important;
+  right: 14px !important;
+}
+.call-video-area .poor-net-pill {
+  top: 14px !important;
+}
+.partner-muted-badge {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  backdrop-filter: blur(12px);
+}
+@media (max-width: 720px) {
+  .call-stage > .call-controls {
+    justify-content: space-evenly !important;
+    gap: 0 !important;
+    padding: 12px 10px max(14px, env(safe-area-inset-bottom)) !important;
+  }
+  .call-video-area .local-preview {
+    bottom: 12px !important;
+    right: 12px !important;
+  }
+  .call-more-backdrop {
+    padding-bottom: calc(84px + env(safe-area-inset-bottom)) !important;
+  }
+}
