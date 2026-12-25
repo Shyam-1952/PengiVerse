@@ -324,6 +324,17 @@ function secureContextError() {
 
 type ActiveSessionInfo = { id: string; deviceLabel: string; connectedAt: number }
 
+function normalizeIceUrl(raw: string): string | null {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return null
+  if (/^(stuns?|turns?):/i.test(trimmed)) return trimmed
+  const bare = trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  if (/^[a-z0-9.-]+(?::\d+)?$/i.test(bare)) {
+    return `turn:${bare.includes(':') ? bare : `${bare}:3478`}`
+  }
+  return null
+}
+
 function getIceServers(extraServers?: RTCIceServer[]): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -332,18 +343,37 @@ function getIceServers(extraServers?: RTCIceServer[]): RTCIceServer[] {
     { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
   ]
+  const pushSafe = (entry: RTCIceServer) => {
+    const rawList = Array.isArray(entry.urls) ? entry.urls : [entry.urls]
+    const cleanList: string[] = []
+    for (const u of rawList) {
+      const norm = normalizeIceUrl(u)
+      if (!norm) continue
+      cleanList.push(norm)
+      if (/^turn:/i.test(norm) && !/[?&]transport=/i.test(norm)) {
+        cleanList.push(`${norm}?transport=tcp`)
+      }
+    }
+    const unique = Array.from(new Set(cleanList))
+    if (!unique.length) return
+    servers.push({
+      urls: unique.length === 1 ? unique[0] : unique,
+      ...(entry.username ? { username: entry.username } : {}),
+      ...(entry.credential ? { credential: entry.credential } : {}),
+    })
+  }
   const turnUrl = (import.meta as any).env?.VITE_TURN_URL
   const turnUsername = (import.meta as any).env?.VITE_TURN_USERNAME
   const turnCredential = (import.meta as any).env?.VITE_TURN_CREDENTIAL
   if (turnUrl) {
-    servers.push({
+    pushSafe({
       urls: turnUrl,
       ...(turnUsername ? { username: turnUsername } : {}),
       ...(turnCredential ? { credential: turnCredential } : {}),
     })
   }
   if (Array.isArray(extraServers) && extraServers.length > 0) {
-    servers.push(...extraServers)
+    for (const entry of extraServers) pushSafe(entry)
   }
   return servers
 }

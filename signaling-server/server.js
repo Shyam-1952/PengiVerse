@@ -890,12 +890,38 @@ const verifyStreamToken = (token, expectedFileId) => {
   }
 }
 
+const normalizeTurnUrls = raw => {
+  const parts = String(raw || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean)
+  const out = []
+  const seen = new Set()
+  const add = u => {
+    if (!seen.has(u)) { seen.add(u); out.push(u) }
+  }
+  for (const part of parts) {
+    if (/^(stuns?|turns?):/i.test(part)) {
+      add(part)
+      if (/^turn:/i.test(part) && !/[?&]transport=/i.test(part)) {
+        add(`${part}?transport=tcp`)
+      }
+      continue
+    }
+    // Strip accidental http:// or https:// prefix if user pasted it
+    const bare = part.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+    if (/^[a-z0-9.-]+(?::\d+)?$/i.test(bare)) {
+      const withPort = bare.includes(':') ? bare : `${bare}:3478`
+      add(`turn:${withPort}`)
+      add(`turn:${withPort}?transport=tcp`)
+    }
+  }
+  return out
+}
+
 const publicTurnServers = () => {
-  const rawUrls = (process.env.TURN_URL || '').split(',').map(s => s.trim()).filter(Boolean)
-  if (!rawUrls.length) return []
+  const urls = normalizeTurnUrls(process.env.TURN_URL || '')
+  if (!urls.length) return []
   const username = (process.env.TURN_USERNAME || '').trim()
   const credential = (process.env.TURN_CREDENTIAL || '').trim()
-  return rawUrls.map(url => ({
+  return urls.map(url => ({
     urls: url,
     ...(username ? { username } : {}),
     ...(credential ? { credential } : {}),
