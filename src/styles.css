@@ -4331,3 +4331,99 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
   border-color: color-mix(in srgb, var(--fuv-accent) 45%, transparent);
   transform: translateY(-1px);
 }
+
+/* === Security Chips, Accessibility & Native Feel Pass === */
+button,
+a,
+[role="button"] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fuv-accent) 85%, #ffffff);
+  outline-offset: 2px;
+}
+
+.safety-code-chip,
+.unreadable-toggle-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.safety-code-chip {
+  background: color-mix(in srgb, var(--fuv-accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fuv-accent) 36%, transparent);
+  color: color-mix(in srgb, var(--fuv-accent) 88%, #ffffff);
+}
+.safety-code-chip:hover {
+  background: color-mix(in srgb, var(--fuv-accent) 26%, transparent);
+}
+:root[data-theme='light'] .safety-code-chip {
+  background: color-mix(in srgb, var(--fuv-accent) 10%, #ffffff);
+  color: var(--fuv-accent-strong);
+}
+
+.unreadable-toggle-chip {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--fuv-muted);
+}
+.unreadable-toggle-chip:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--fuv-text);
+}
+:root[data-theme='light'] .unreadable-toggle-chip {
+  background: rgba(20, 24, 40, 0.04);
+  border-color: rgba(20, 24, 40, 0.14);
+  color: #4f566b;
+}
+
+/* Subtle bubble entrance & native mobile sheet ergonomics */
+@keyframes pv-msg-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.msg-group-wrap {
+  animation: pv-msg-in .18s ease;
+}
+
+@media (max-width: 680px) {
+  .encryption-divider {
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  .gallery-panel,
+  .profile-settings-panel,
+  .calllog-panel,
+  .scheduled-panel {
+    max-height: min(90dvh, 90vh);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    border-radius: 20px;
+  }
+  .composer {
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

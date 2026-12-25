@@ -290,6 +290,58 @@ async function deriveKey(passphrase: string) {
   return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: new TextEncoder().encode('liquidcomm-local-v1'), iterations: 150000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
 
+const KEYSTORE_DB_NAME = 'pengiverse-keystore-v1'
+const KEYSTORE_STORE_NAME = 'keys'
+
+function openKeystoreDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(KEYSTORE_DB_NAME, 1)
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(KEYSTORE_STORE_NAME)) {
+        req.result.createObjectStore(KEYSTORE_STORE_NAME)
+      }
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+async function getOrCreateLocalDeviceKey(username: string): Promise<CryptoKey | null> {
+  if (!isSecureCommunicationContext() || typeof indexedDB === 'undefined') return null
+  const keyId = `local-device-v1:${username}`
+  const db = await openKeystoreDb()
+  try {
+    const existing = await new Promise<CryptoKey | undefined>((resolve, reject) => {
+      const tx = db.transaction(KEYSTORE_STORE_NAME, 'readonly')
+      const req = tx.objectStore(KEYSTORE_STORE_NAME).get(keyId)
+      req.onsuccess = () => resolve(req.result as CryptoKey | undefined)
+      req.onerror = () => reject(req.error)
+    })
+    if (existing instanceof CryptoKey) return existing
+    const generated = await crypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      false, // non-extractable: raw key bytes cannot be exported by JS
+      ['encrypt', 'decrypt'],
+    )
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(KEYSTORE_STORE_NAME, 'readwrite')
+      const req = tx.objectStore(KEYSTORE_STORE_NAME).put(generated, keyId)
+      req.onsuccess = () => resolve()
+      req.onerror = () => reject(req.error)
+    })
+    return generated
+  } finally {
+    db.close()
+  }
+}
+
+async function computeSafetyCode(myJwk: JsonWebKey, partnerJwk: JsonWebKey): Promise<string> {
+  const pair = [keyFingerprint(myJwk), keyFingerprint(partnerJwk)].sort().join('|')
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pair))
+  const hex = Array.from(new Uint8Array(digest)).slice(0, 6).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()
+  return `${hex.slice(0, 4)} · ${hex.slice(4, 8)} · ${hex.slice(8, 12)}`
+}
+
 async function encryptText(text: string, key: CryptoKey) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text))
@@ -479,6 +531,9 @@ function App() {
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
   const [reactionPickerId, setReactionPickerId] = useState<string | null>(null)
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null)
+  const [safetyCode, setSafetyCode] = useState('')
+  const [showSafetyCode, setShowSafetyCode] = useState(false)
+  const [hideUnreadable, setHideUnreadable] = useState(false)
   const [showSearch, setShowSearch] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [showGallery, setShowGallery] = useState(false)
@@ -921,6 +976,7 @@ function App() {
         setShowMobileMenu(false)
         setReactionPickerId(null)
         setActiveMessageId(null)
+        setShowSafetyCode(false)
         setShowSearch(false)
         setShowDeviceSettings(false)
         setShowProfileSettings(false)
@@ -975,18 +1031,46 @@ function App() {
     const usernameValue = user?.username
     if (!usernameValue) return
     let cancelled = false
-    deriveKey(`${usernameValue}-liquidcomm-device-key`)
-      .then(async localKey => {
+    Promise.all([
+      getOrCreateLocalDeviceKey(usernameValue).catch(() => null),
+      deriveKey(`${usernameValue}-liquidcomm-device-key`),
+    ])
+      .then(async ([strongKey, legacyKey]) => {
         if (cancelled) return
-        localKeyRef.current = localKey
+        const activeKey = strongKey ?? legacyKey
+        localKeyRef.current = activeKey
         const stored = await loadMessages()
         if (cancelled) return
         const readable = await Promise.all(stored.map(async item => {
           if (item.localCipher && item.localIv) {
-            try { return { ...item, text: await decryptText(item.localCipher, item.localIv, localKey) } } catch { return item }
+            try {
+              return { ...item, text: await decryptText(item.localCipher, item.localIv, activeKey) }
+            } catch {
+              if (strongKey) {
+                try {
+                  const migratedText = await decryptText(item.localCipher, item.localIv, legacyKey)
+                  const reencrypted = await encryptText(migratedText, strongKey)
+                  await saveMessage({ ...item, text: 'Encrypted message', localCipher: reencrypted.cipher, localIv: reencrypted.iv }).catch(() => undefined)
+                  return { ...item, text: migratedText, localCipher: reencrypted.cipher, localIv: reencrypted.iv }
+                } catch { return item }
+              }
+              return item
+            }
           }
           if (item.cipher && item.iv && item.text === 'Encrypted message') {
-            try { return { ...item, text: await decryptText(item.cipher, item.iv, localKey) } } catch { return item }
+            try {
+              return { ...item, text: await decryptText(item.cipher, item.iv, activeKey) }
+            } catch {
+              if (strongKey) {
+                try {
+                  const migratedText = await decryptText(item.cipher, item.iv, legacyKey)
+                  const reencrypted = await encryptText(migratedText, strongKey)
+                  await saveMessage({ ...item, text: 'Encrypted message', localCipher: reencrypted.cipher, localIv: reencrypted.iv }).catch(() => undefined)
+                  return { ...item, text: migratedText, localCipher: reencrypted.cipher, localIv: reencrypted.iv }
+                } catch { return item }
+              }
+              return item
+            }
           }
           return item
         }))
@@ -1699,6 +1783,7 @@ function App() {
           passwordRef.current = ''
           keyRef.current = null
           partnerKeyFingerprintRef.current = ''
+          setSafetyCode('')
           pendingMessagesRef.current = []
           setConnectionStatus('Authentication rejected')
           setAuthError(message.error || 'Invalid username or password.')
@@ -1720,6 +1805,7 @@ function App() {
           } else {
             keyRef.current = null
             partnerKeyFingerprintRef.current = ''
+            setSafetyCode('')
           }
         }
         if (message.type === 'delivery') {
@@ -1913,6 +1999,10 @@ function App() {
             if (fingerprint !== partnerKeyFingerprintRef.current || !keyRef.current) {
               keyRef.current = await deriveSessionKey(pair.privateKey, message.publicKey)
               partnerKeyFingerprintRef.current = fingerprint
+              exportPublicKey(pair)
+                .then(myPub => computeSafetyCode(myPub, message.publicKey))
+                .then(code => { if (!disposed) setSafetyCode(code) })
+                .catch(() => undefined)
               setDeliveryError(current => (
                 current.includes('key') || current.includes('decrypt') ? '' : current
               ))
@@ -2416,6 +2506,8 @@ function App() {
     uploadAbortsRef.current.clear()
     downloadingMediaRef.current.clear()
     partnerKeyFingerprintRef.current = ''
+    setSafetyCode('')
+    setShowSafetyCode(false)
     partnerOnlineRef.current = false
     setPartnerMeta(prev => ({ ...prev, online: false }))
     pendingMessagesRef.current = []
@@ -3046,7 +3138,7 @@ function App() {
     saveVaultPassphrase(trimmed)
     setVaultPassphraseActive(true)
     setVaultPassphraseDraft('')
-    setProfileSuccess('Zero-knowledge vault passphrase active on this device.')
+    setProfileSuccess('Zero-knowledge vault passphrase active in memory for this tab only.')
   }
 
   const clearCustomVaultPassphrase = () => {
@@ -4763,12 +4855,17 @@ function App() {
     .filter(m => !isExpiredMessage(m.expiresAt))
     .sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0) || a.id.localeCompare(b.id))
 
+  const unreadableCount = orderedMessages.filter(m => m.text === 'Encrypted message' && !m.fileMeta && !m.deleted).length
+  const filteredOrdered = hideUnreadable
+    ? orderedMessages.filter(m => !(m.text === 'Encrypted message' && !m.fileMeta && !m.deleted))
+    : orderedMessages
+
   const visibleMessages = showSearch && searchQuery.trim()
-    ? orderedMessages.filter(m => !m.deleted && (
+    ? filteredOrdered.filter(m => !m.deleted && (
       m.text.toLowerCase().includes(searchQuery.trim().toLowerCase()) ||
       (m.fileMeta?.name ?? '').toLowerCase().includes(searchQuery.trim().toLowerCase())
     ))
-    : orderedMessages
+    : filteredOrdered
 
   const isSearching = Boolean(showSearch && searchQuery.trim())
   const totalVisible = visibleMessages.length
@@ -5503,6 +5600,27 @@ function App() {
           <div className="encryption-divider">
             <LockKeyhole size={12} /> {driveEnabled ? 'End-to-end encrypted · Synced with Google Drive' : 'Messages are encrypted on this device'}
             {disappearingMs > 0 && <span className="ttl-chip"><Clock size={11} /> {formatDisappearingLabel(disappearingMs)}</span>}
+            {safetyCode && (
+              <button
+                type="button"
+                className="safety-code-chip"
+                onClick={() => setShowSafetyCode(v => !v)}
+                aria-expanded={showSafetyCode}
+                title="Verify end-to-end encryption safety code with your partner"
+              >
+                {showSafetyCode ? `Code: ${safetyCode}` : 'Verify E2E'}
+              </button>
+            )}
+            {unreadableCount > 0 && (
+              <button
+                type="button"
+                className="unreadable-toggle-chip"
+                onClick={() => setHideUnreadable(v => !v)}
+                title={hideUnreadable ? 'Show undecryptable placeholder messages' : 'Temporarily hide undecryptable placeholder messages (nothing is deleted)'}
+              >
+                {hideUnreadable ? `Show ${unreadableCount} hidden` : `Hide ${unreadableCount} unreadable`}
+              </button>
+            )}
           </div>
           {deliveryError && <div className="auth-error message-error">{deliveryError}</div>}
           {hiddenCount > 0 && (
@@ -6176,7 +6294,7 @@ function App() {
                   </div>
                 </div>
                 <div className="setting-group">
-                  <label htmlFor="pref-vault-passphrase">Zero-knowledge vault passphrase (optional)</label>
+                  <label htmlFor="pref-vault-passphrase">Zero-knowledge vault passphrase (optional · memory only)</label>
                   <div className="pin-row">
                     <input
                       id="pref-vault-passphrase"

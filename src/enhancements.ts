@@ -394,20 +394,23 @@ export type PinnedMessageRef = {
 }
 
 const VAULT_PASSPHRASE_KEY = 'pengiverse-vault-passphrase'
+let vaultPassphraseMemory = ''
+
+function purgeLegacyVaultPassphraseStorage() {
+  try {
+    localStorage.removeItem(VAULT_PASSPHRASE_KEY)
+  } catch { /* storage unavailable */ }
+}
 
 export function loadVaultPassphrase(): string {
-  try {
-    return localStorage.getItem(VAULT_PASSPHRASE_KEY) || ''
-  } catch {
-    return ''
-  }
+  // Never persist raw vault passphrases in Web Storage; scrub any legacy copy on disk.
+  purgeLegacyVaultPassphraseStorage()
+  return vaultPassphraseMemory
 }
 
 export function saveVaultPassphrase(passphrase: string) {
-  try {
-    if (passphrase) localStorage.setItem(VAULT_PASSPHRASE_KEY, passphrase)
-    else localStorage.removeItem(VAULT_PASSPHRASE_KEY)
-  } catch { /* storage unavailable */ }
+  purgeLegacyVaultPassphraseStorage()
+  vaultPassphraseMemory = passphrase || ''
 }
 
 export async function deriveVaultPassphraseKey(passphrase: string): Promise<CryptoKey> {
