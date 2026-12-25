@@ -505,8 +505,6 @@ function App() {
   const remoteMutedRef = useRef(false)
   remoteMutedRef.current = remoteMuted
   const [partnerMicMuted, setPartnerMicMuted] = useState(false)
-  const micEnabledRef = useRef(micEnabled)
-  micEnabledRef.current = micEnabled
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const swipeStartRef = useRef<{ id: string; x: number; y: number } | null>(null)
   const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null)
@@ -614,6 +612,8 @@ function App() {
   const [incomingCall, setIncomingCall] = useState(false)
   const [callMode, setCallMode] = useState<'video' | 'audio'>('video')
   const [micEnabled, setMicEnabled] = useState(true)
+  const micEnabledRef = useRef(micEnabled)
+  micEnabledRef.current = micEnabled
   const [cameraEnabled, setCameraEnabled] = useState(true)
   const [recording, setRecording] = useState(false)
   const [recordings, setRecordings] = useState<{ name: string; url: string }[]>([])
