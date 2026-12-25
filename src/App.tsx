@@ -397,6 +397,19 @@ async function applySafeLocalDescription(
   return peer.localDescription?.sdp || desc.sdp || ''
 }
 
+function formatConsistentTime(sentAt?: number, fallback?: string): string {
+  if (typeof sentAt === 'number' && Number.isFinite(sentAt) && sentAt > 0) {
+    try {
+      return new Date(sentAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true })
+    } catch { /* fall through */ }
+  }
+  return fallback || ''
+}
+
+function normalizeDisplaySender(raw: string): string {
+  return raw === 'Admin' ? 'Shyam' : raw
+}
+
 function partnerOfUser(username: 'Shyam' | 'Penguin'): 'Shyam' | 'Penguin' {
   return username === 'Shyam' ? 'Penguin' : 'Shyam'
 }
@@ -465,6 +478,7 @@ function App() {
   const [replyTarget, setReplyTarget] = useState<ReplyRef | null>(null)
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
   const [reactionPickerId, setReactionPickerId] = useState<string | null>(null)
+  const [activeMessageId, setActiveMessageId] = useState<string | null>(null)
   const [showSearch, setShowSearch] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [showGallery, setShowGallery] = useState(false)
@@ -906,6 +920,7 @@ function App() {
         setShowMediaMenu(false)
         setShowMobileMenu(false)
         setReactionPickerId(null)
+        setActiveMessageId(null)
         setShowSearch(false)
         setShowDeviceSettings(false)
         setShowProfileSettings(false)
@@ -5167,16 +5182,9 @@ function App() {
           </div>
           <div className="header-actions">
             <button aria-label="Search messages" title="Search (Ctrl+K)" className={showSearch ? 'active' : ''} onClick={() => { setShowSearch(v => !v); setSearchQuery('') }}><Search size={17} /></button>
-            <button className="desktop-only-action" aria-label="Watch Together" title="Watch Together" onClick={() => setShowWatch(true)}><Tv size={17} /></button>
-            <button className="desktop-only-action" aria-label="Mini-Games" title="Mini-Games" onClick={() => setShowGames(true)}><Gamepad2 size={17} /></button>
-            <button className="desktop-only-action" aria-label="Our Space" title="Our Space" onClick={() => setShowSpace(true)}><CalendarHeart size={17} /></button>
-            <button className="desktop-only-action" aria-label="Media gallery" title="Media gallery" onClick={() => setShowGallery(true)}><Images size={17} /></button>
-            <button className="desktop-only-action" aria-label="Lock chat" title="Lock chat" onClick={() => { setLockError(''); setIsLocked(true) }}><Lock size={17} /></button>
-            <button className="desktop-only-action" aria-label="Account settings" title="Account settings" onClick={openProfileSettings}><UserCog size={17} /></button>
             <button className="desktop-only-action schedule-trigger-btn" aria-label="Call history" title="Call history" onClick={openCallLogsModal}><PhoneCall size={17} />{unseenMissedCallCount > 0 && <span className="missed-call-badge">{unseenMissedCallCount}</span>}</button>
             <button aria-label="Start audio call" title="Audio call" onClick={() => startCall('audio')}><Phone size={17} /></button>
             <button aria-label="Start video call" title="Video call" onClick={() => startCall('video')}><Video size={17} /></button>
-            <button className="desktop-only-action" aria-label="Log out" title="Log out" onClick={() => setShowLogoutModal(true)}><LogOut size={17} /></button>
             <button className={`mobile-more-button${showMobileMenu ? ' active' : ''}`} aria-label="More options" title="More options" aria-expanded={showMobileMenu} onClick={() => setShowMobileMenu(v => !v)}><MoreVertical size={18} /></button>
           </div>
         </header>
@@ -5491,7 +5499,7 @@ function App() {
           </div>
         )}
 
-        <div className="messages" ref={messagesRef} onScroll={handleMessageScroll}>
+        <div className="messages" ref={messagesRef} onScroll={handleMessageScroll} onClick={e => { if (e.target === e.currentTarget) { setActiveMessageId(null); setReactionPickerId(null) } }}>
           <div className="encryption-divider">
             <LockKeyhole size={12} /> {driveEnabled ? 'End-to-end encrypted · Synced with Google Drive' : 'Messages are encrypted on this device'}
             {disappearingMs > 0 && <span className="ttl-chip"><Clock size={11} /> {formatDisappearingLabel(disappearingMs)}</span>}
@@ -5521,7 +5529,13 @@ function App() {
                 {isUnreadStart && <div className="unread-divider"><span>New messages</span></div>}
               <div
                 id={`msg-${message.id}`}
-                className={`message-row ${isMine ? 'sent' : 'received'}`}
+                className={`message-row ${isMine ? 'sent' : 'received'}${activeMessageId === message.id ? ' actions-open' : ''}${message.text === 'Encrypted message' && !fileMeta && !message.deleted ? ' is-unreadable' : ''}`}
+                onClick={e => {
+                  if (message.deleted) return
+                  const target = e.target as HTMLElement
+                  if (target.closest('button, a, video, audio, input')) return
+                  setActiveMessageId(prev => prev === message.id ? null : message.id)
+                }}
                 onTouchStart={e => {
                   if (message.deleted) return
                   const t = e.touches[0]
@@ -5541,7 +5555,7 @@ function App() {
                   }
                 }}
               >
-                {!isMine && <div className="message-avatar">{((profiles[message.sender] || message.sender)[0] || '?').toUpperCase()}</div>}
+                {!isMine && <div className="message-avatar">{((profiles[normalizeDisplaySender(message.sender) as AccountId] || normalizeDisplaySender(message.sender))[0] || '?').toUpperCase()}</div>}
                 <div className="message-content">
                   <div className="bubble-wrap">
                     {!message.deleted && (
@@ -5614,6 +5628,8 @@ function App() {
                             </div>
                           ) : parsedPoll ? (
                             <PollBubbleCard poll={parsedPoll} myId={user.username} onVote={optIdx => handlePollVote(message.id, optIdx)} />
+                          ) : message.text === 'Encrypted message' && !fileMeta ? (
+                            <span className="unreadable-msg"><Lock size={12} /> Encrypted message</span>
                           ) : (
                             <>
                               <FormattedText text={message.text} />
@@ -5641,7 +5657,7 @@ function App() {
                   <div className="message-meta">
                     {message.editedAt && !message.deleted && <span className="edited-tag">edited</span>}
                     {message.expiresAt && !message.deleted && <Clock size={10} />}
-                    {message.time}
+                    {formatConsistentTime(message.sentAt, message.time)}
                     {isMine && !message.deleted && (
                       <>
                         {message.status === 'failed' ? (

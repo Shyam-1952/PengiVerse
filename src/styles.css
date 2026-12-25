@@ -4169,3 +4169,165 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
   font-weight: 600;
   padding: 8px;
 }
+
+/* === GOAT UI Polish Pass === */
+/* Unified thin scrollbars */
+.messages::-webkit-scrollbar,
+.settings-content::-webkit-scrollbar,
+.calllog-list::-webkit-scrollbar,
+.scheduled-list::-webkit-scrollbar,
+.watch-drive-list::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.messages::-webkit-scrollbar-thumb,
+.settings-content::-webkit-scrollbar-thumb,
+.calllog-list::-webkit-scrollbar-thumb,
+.scheduled-list::-webkit-scrollbar-thumb,
+.watch-drive-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+.messages::-webkit-scrollbar-thumb:hover,
+.settings-content::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+/* Refined calm chat header */
+.chat-header {
+  backdrop-filter: blur(18px) saturate(1.3);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.header-actions button {
+  transition: background .14s ease, color .14s ease, transform .12s ease;
+}
+.header-actions button:hover {
+  transform: translateY(-1px);
+}
+
+/* Refined message bubbles & muted undecryptable pill */
+.message-row {
+  margin: 3px 0;
+  transition: opacity .15s ease;
+}
+.message-row.sent .bubble {
+  border-radius: 18px 18px 5px 18px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+.message-row.received .bubble {
+  border-radius: 18px 18px 18px 5px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.12);
+}
+:root[data-theme='light'] .message-row.received .bubble {
+  border-color: rgba(20, 24, 40, 0.08);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+}
+.message-row.is-unreadable .bubble {
+  background: rgba(255, 255, 255, 0.04) !important;
+  border: 1px dashed rgba(255, 255, 255, 0.14) !important;
+  box-shadow: none !important;
+  padding: 7px 12px;
+}
+:root[data-theme='light'] .message-row.is-unreadable .bubble {
+  background: rgba(20, 24, 40, 0.04) !important;
+  border-color: rgba(20, 24, 40, 0.16) !important;
+}
+.unreadable-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-style: italic;
+  color: var(--fuv-muted);
+  opacity: 0.85;
+}
+.message-meta {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+/* Smooth tap-to-reveal message actions on mobile (zero visual noise!) */
+@media (max-width: 720px) {
+  .message-row .message-actions {
+    display: none;
+  }
+  .message-row.actions-open .message-actions {
+    display: inline-flex;
+    opacity: 1;
+    pointer-events: auto;
+    padding: 3px 5px;
+    border-radius: 999px;
+    background: rgba(20, 23, 34, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    gap: 3px;
+    animation: pv-pop-in .14s ease;
+  }
+  :root[data-theme='light'] .message-row.actions-open .message-actions {
+    background: #ffffff;
+    border-color: rgba(20, 24, 40, 0.12);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  }
+  .message-row.actions-open .message-actions button {
+    background: transparent;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+  }
+  .message-row.actions-open .bubble {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--fuv-accent) 45%, transparent);
+  }
+  .messages {
+    padding: 12px 12px 10px;
+    gap: 4px;
+  }
+}
+
+/* Unified sleek modal polish & entrance motion */
+@keyframes pv-pop-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.gallery-panel {
+  border-radius: 20px !important;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55) !important;
+  animation: pv-pop-in .18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.gallery-panel .settings-header {
+  padding: 15px 18px;
+}
+.gallery-panel .settings-header h2 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.gallery-panel .settings-content {
+  padding: 16px 18px 18px;
+}
+
+/* Crisp composer pill feel */
+.composer textarea {
+  border-radius: 22px !important;
+  transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.composer textarea:focus {
+  border-color: color-mix(in srgb, var(--fuv-accent) 60%, transparent) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--fuv-accent) 18%, transparent);
+}
+
+/* Polished sidebar cards */
+.profile-card,
+.connection-card {
+  border-radius: 14px;
+  transition: background .15s ease, border-color .15s ease, transform .12s ease;
+}
+.profile-card:hover {
+  border-color: color-mix(in srgb, var(--fuv-accent) 45%, transparent);
+  transform: translateY(-1px);
+}
