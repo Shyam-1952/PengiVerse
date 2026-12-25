@@ -572,6 +572,9 @@ function App() {
   const ringtoneStopRef = useRef<(() => void) | null>(null)
   const [callChatOpen, setCallChatOpen] = useState(false)
   const [showCallMore, setShowCallMore] = useState(false)
+  const [showRecordMenu, setShowRecordMenu] = useState(false)
+  const [recordingMode, setRecordingMode] = useState<'remote' | 'local' | 'both'>('both')
+  const [partnerRecording, setPartnerRecording] = useState(false)
   const [callUnreadCount, setCallUnreadCount] = useState(0)
   const callChatOpenRef = useRef(false)
   const callActiveRef = useRef(false)
@@ -912,6 +915,7 @@ function App() {
         setShowCameraModal(false)
         setShowCallLogs(false)
         setShowCallMore(false)
+        setShowRecordMenu(false)
         setShowLogoutModal(false)
         setShowDoodle(false)
         setShowGames(false)
@@ -1985,6 +1989,14 @@ function App() {
         if (message.type === 'call_media_state') {
           if (message.callId && activeCallIdRef.current && message.callId !== activeCallIdRef.current) return
           if (typeof message.micMuted === 'boolean') setPartnerMicMuted(message.micMuted)
+          return
+        }
+        if (message.type === 'recording_started') {
+          setPartnerRecording(true)
+          return
+        }
+        if (message.type === 'recording_stopped') {
+          setPartnerRecording(false)
           return
         }
         if (message.type === 'call_busy') {
@@ -4393,7 +4405,9 @@ function App() {
     setLiveMicLevel(0)
     setRemoteMuted(false)
     setPartnerMicMuted(false)
+    setPartnerRecording(false)
     setShowCallMore(false)
+    setShowRecordMenu(false)
     setCallSeconds(0)
     if ((window as any).__liquidCommQualityTimer) {
       window.clearInterval((window as any).__liquidCommQualityTimer)
@@ -4534,9 +4548,11 @@ function App() {
     } catch { setDeliveryError('Full-screen mode is not available') }
   }
 
-  const startRecording = async () => {
+  const startRecording = async (mode: 'remote' | 'local' | 'both' = 'both') => {
     if (!callActive || user?.role !== 'Administrator' || !streamRef.current) return
     if (recording) return
+    setShowRecordMenu(false)
+    setRecordingMode(mode)
 
     chunksRef.current = []
     setRecordingDuration(0)
@@ -4544,8 +4560,10 @@ function App() {
     try {
       if (!recordingCanvasRef.current) recordingCanvasRef.current = document.createElement('canvas')
       const canvas = recordingCanvasRef.current
-      const W = 1920
-      const H = 1080
+      const refVideo = mode === 'local' ? localVideo.current : remoteVideo.current
+      const isPortrait = Boolean(refVideo?.videoWidth && refVideo?.videoHeight && refVideo.videoHeight > refVideo.videoWidth)
+      const W = isPortrait ? 1080 : 1920
+      const H = isPortrait ? 1920 : 1080
       canvas.width = W
       canvas.height = H
       const context = canvas.getContext('2d')
@@ -4573,33 +4591,48 @@ function App() {
         context.fillStyle = '#090a0d'
         context.fillRect(0, 0, W, H)
 
-        const remoteVideoElement = remoteVideo.current
-        if (remoteVideoElement && remoteStream && remoteVideoReady) {
-          drawCover(remoteVideoElement, 0, 0, W, H)
+        if (mode === 'local') {
+          const localEl = localVideo.current
+          if (localEl && cameraEnabled && callMode === 'video' && localEl.readyState >= 2) {
+            drawCover(localEl, 0, 0, W, H)
+          } else {
+            context.fillStyle = '#171820'
+            context.fillRect(0, 0, W, H)
+            context.fillStyle = '#f4f5f7'
+            context.font = '600 48px Arial'
+            context.textAlign = 'center'
+            context.fillText(profiles[user.username] || user.username, W / 2, H / 2)
+          }
         } else {
-          context.fillStyle = '#171820'
-          context.fillRect(0, 0, W, H)
-          context.fillStyle = '#f4f5f7'
-          context.font = '600 48px Arial'
-          context.textAlign = 'center'
-          context.fillText(profiles[partner] || partner, W / 2, H / 2)
-        }
-
-        const pipWidth = 384
-        const pipHeight = 216
-        const pipX = W - pipWidth - 40
-        const pipY = H - pipHeight - 40
-        context.fillStyle = '#171820'
-        context.fillRect(pipX - 4, pipY - 4, pipWidth + 8, pipHeight + 8)
-        if (cameraEnabled && callMode === 'video' && localVideo.current?.readyState && localVideo.current.readyState >= 2) {
-          drawCover(localVideo.current as HTMLVideoElement, pipX, pipY, pipWidth, pipHeight)
-        } else {
-          context.fillStyle = '#20212a'
-          context.fillRect(pipX, pipY, pipWidth, pipHeight)
-          context.fillStyle = '#f4f5f7'
-          context.font = '600 28px Arial'
-          context.textAlign = 'center'
-          context.fillText(profiles[user.username] || user.username, pipX + pipWidth / 2, pipY + pipHeight / 2)
+          const remoteEl = remoteVideo.current
+          if (remoteEl && remoteStream && remoteVideoReady) {
+            drawCover(remoteEl, 0, 0, W, H)
+          } else {
+            context.fillStyle = '#171820'
+            context.fillRect(0, 0, W, H)
+            context.fillStyle = '#f4f5f7'
+            context.font = '600 48px Arial'
+            context.textAlign = 'center'
+            context.fillText(profiles[partner] || partner, W / 2, H / 2)
+          }
+          if (mode === 'both') {
+            const pipWidth = isPortrait ? 270 : 384
+            const pipHeight = isPortrait ? 360 : 216
+            const pipX = W - pipWidth - 40
+            const pipY = H - pipHeight - 40
+            context.fillStyle = '#171820'
+            context.fillRect(pipX - 4, pipY - 4, pipWidth + 8, pipHeight + 8)
+            if (cameraEnabled && callMode === 'video' && localVideo.current?.readyState && localVideo.current.readyState >= 2) {
+              drawCover(localVideo.current as HTMLVideoElement, pipX, pipY, pipWidth, pipHeight)
+            } else {
+              context.fillStyle = '#20212a'
+              context.fillRect(pipX, pipY, pipWidth, pipHeight)
+              context.fillStyle = '#f4f5f7'
+              context.font = '600 28px Arial'
+              context.textAlign = 'center'
+              context.fillText(profiles[user.username] || user.username, pipX + pipWidth / 2, pipY + pipHeight / 2)
+            }
+          }
         }
 
         recordingAnimationRef.current = requestAnimationFrame(drawFrame)
@@ -4625,8 +4658,14 @@ function App() {
         } catch { /* track unavailable */ }
       }
 
-      addAudioSource(streamRef.current)
-      addAudioSource(remoteStreamRef.current)
+      if (mode === 'local') {
+        addAudioSource(streamRef.current)
+      } else if (mode === 'remote') {
+        addAudioSource(remoteStreamRef.current)
+      } else {
+        addAudioSource(streamRef.current)
+        addAudioSource(remoteStreamRef.current)
+      }
       recordingSourcesRef.current = sources
 
       destination.stream.getAudioTracks().forEach(track => composedStream.addTrack(track))
@@ -4659,7 +4698,9 @@ function App() {
         }
         const url = URL.createObjectURL(blob)
         const extension = mimeContainer === 'video/mp4' ? 'mp4' : 'webm'
-        const name = `PengiVerse_Call_${new Date().toISOString().slice(0, 10)}_${new Date().toTimeString().slice(0, 8).replace(/:/g, '-')}.${extension}`
+        const tag = mode === 'remote' ? (profiles[partner] || partner) : mode === 'local' ? 'MyVideo' : 'Call'
+        const safeTag = tag.replace(/[^a-zA-Z0-9_-]/g, '') || 'Call'
+        const name = `PengiVerse_${safeTag}_${new Date().toISOString().slice(0, 10)}_${new Date().toTimeString().slice(0, 8).replace(/:/g, '-')}.${extension}`
         setRecordings(current => [...current, { name, url }])
       }
       recorder.onerror = () => setDeliveryError('Recording failed unexpectedly')
@@ -4667,7 +4708,7 @@ function App() {
       recorderRef.current = recorder
       setRecording(true)
       if (signalingRef.current?.readyState === WebSocket.OPEN) {
-        signalingRef.current.send(JSON.stringify({ type: 'recording_started', to: partner }))
+        signalingRef.current.send(JSON.stringify({ type: 'recording_started', to: partner, mode }))
       }
     } catch (error) {
       setRecording(false)
@@ -5220,7 +5261,39 @@ function App() {
               )}
 
               {recording && user.role === 'Administrator' && (
-                <div className="recording-badge"><span /> REC {Math.floor(recordingDuration / 60).toString().padStart(2, '0')}:{(recordingDuration % 60).toString().padStart(2, '0')}</div>
+                <div className="recording-badge"><span /> REC {recordingMode === 'remote' ? `(${partnerDisplayName})` : recordingMode === 'local' ? '(You)' : ''} {Math.floor(recordingDuration / 60).toString().padStart(2, '0')}:{(recordingDuration % 60).toString().padStart(2, '0')}</div>
+              )}
+              {partnerRecording && !recording && (
+                <div className="recording-badge"><span /> {partnerDisplayName} is recording</div>
+              )}
+              {showRecordMenu && user.role === 'Administrator' && !recording && (
+                <div className="record-mode-backdrop" onClick={() => setShowRecordMenu(false)}>
+                  <div className="record-mode-card" role="menu" aria-label="Choose recording mode" onClick={e => e.stopPropagation()}>
+                    <strong>Choose what to record</strong>
+                    <button type="button" onClick={() => startRecording('remote')}>
+                      <Video size={16} />
+                      <div>
+                        <span>Record {partnerDisplayName} only</span>
+                        <small>Full HD video + {partnerDisplayName}&apos;s audio</small>
+                      </div>
+                    </button>
+                    <button type="button" onClick={() => startRecording('local')}>
+                      <Video size={16} />
+                      <div>
+                        <span>Record your video only</span>
+                        <small>Full HD camera + your mic audio</small>
+                      </div>
+                    </button>
+                    <button type="button" onClick={() => startRecording('both')}>
+                      <Video size={16} />
+                      <div>
+                        <span>Record both (PiP)</span>
+                        <small>Full call video + both audio tracks</small>
+                      </div>
+                    </button>
+                    <button type="button" className="record-cancel-btn" onClick={() => setShowRecordMenu(false)}>Cancel</button>
+                  </div>
+                </div>
               )}
 
               <div
@@ -5345,7 +5418,7 @@ function App() {
                       <button
                         type="button"
                         className={recording ? 'danger' : ''}
-                        onClick={() => { setShowCallMore(false); recording ? stopRecording() : startRecording() }}
+                        onClick={() => { setShowCallMore(false); recording ? stopRecording() : setShowRecordMenu(true) }}
                       >
                         <span className="rec-dot-label">{recording ? 'STOP' : 'REC'}</span>
                         <span>{recording ? 'Stop Rec' : 'Record'}</span>
@@ -5383,7 +5456,7 @@ function App() {
               {callMode === 'video' && <button className="desktop-call-only" aria-label="Picture in Picture" title="Picture in Picture" onClick={toggleManualPip}><PictureInPicture2 size={18} /></button>}
               <button className="desktop-call-only" aria-label="Enter full screen" title="Full screen" onClick={toggleFullscreen}><Maximize2 size={18} /></button>
               <button aria-label="Device settings" title="Device settings" className={`desktop-call-only${showDeviceSettings ? ' active' : ''}`} onClick={() => setShowDeviceSettings(value => !value)}><Settings2 size={18} /></button>
-              {user.role === 'Administrator' && callMode === 'video' && <button aria-label={recording ? 'Stop recording' : 'Start recording'} title={recording ? 'Stop recording' : 'Start recording'} className={`desktop-call-only${recording ? ' recording' : ''}`} onClick={() => recording ? stopRecording() : startRecording()}>{recording ? 'STOP' : 'REC'}</button>}
+              {user.role === 'Administrator' && callMode === 'video' && <button aria-label={recording ? 'Stop recording' : 'Start recording'} title={recording ? 'Stop recording' : 'Choose what to record'} className={`desktop-call-only${recording ? ' recording' : ''}`} onClick={() => recording ? stopRecording() : setShowRecordMenu(v => !v)}>{recording ? 'STOP' : 'REC'}</button>}
             </div>
           </section>
         )}
