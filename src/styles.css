@@ -3921,3 +3921,80 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
     max-width: calc(100% - 20px);
   }
 }
+
+/* Full-bleed clean call stage (desktop + mobile): hide chat header & float tiny corner pills */
+.chat-panel.call-active {
+  grid-template-rows: minmax(0, 1fr) !important;
+}
+.chat-panel.call-active > .chat-header {
+  display: none !important;
+}
+.call-topbar {
+  top: max(14px, env(safe-area-inset-top)) !important;
+  left: max(14px, env(safe-area-inset-left)) !important;
+  right: max(14px, env(safe-area-inset-right)) !important;
+  height: auto !important;
+  padding: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  pointer-events: none;
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.call-topbar > div {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(12, 14, 22, 0.62);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+}
+.call-topbar .stats-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e8ecff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.call-topbar .stats-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+@media (min-width: 721px) {
+  .call-controls {
+    bottom: 18px !important;
+    padding: 8px 10px !important;
+    height: auto !important;
+    gap: 8px !important;
+    border-radius: 999px !important;
+  }
+  .call-controls button {
+    border-radius: 50% !important;
+  }
+  .call-controls button.end-call {
+    border-radius: 999px !important;
+    width: 60px !important;
+    flex-basis: 60px !important;
+  }
+  .local-preview {
+    bottom: 88px !important;
+    right: 20px !important;
+  }
+}
