@@ -1,4 +1,4 @@
-export type VideoQualityPreset = 'max' | '1080p' | '720p' | '480p'
+export type VideoQualityPreset = 'auto' | 'smooth' | '720p' | '1080p' | 'max'
 export type AudioModePreset = 'voice_pro' | 'studio' | 'natural'
 
 export type CallQualityPrefs = {
@@ -14,10 +14,10 @@ export type CallQualityPrefs = {
   fitMode: 'contain' | 'cover'
 }
 
-const CALL_QUALITY_KEY = 'pengiverse-call-quality-prefs'
+const CALL_QUALITY_KEY = 'pengiverse-call-quality-prefs-v2'
 
 export const DEFAULT_CALL_QUALITY_PREFS: CallQualityPrefs = {
-  videoPreset: 'max',
+  videoPreset: 'auto',
   audioMode: 'voice_pro',
   autoGainControl: true,
   highPassFilter: true,
@@ -34,10 +34,10 @@ export function loadCallQualityPrefs(): CallQualityPrefs {
     const raw = localStorage.getItem(CALL_QUALITY_KEY)
     if (!raw) return { ...DEFAULT_CALL_QUALITY_PREFS }
     const p = JSON.parse(raw) as Partial<CallQualityPrefs>
-    const validVideo: VideoQualityPreset[] = ['max', '1080p', '720p', '480p']
+    const validVideo: VideoQualityPreset[] = ['auto', 'smooth', '720p', '1080p', 'max']
     const validAudio: AudioModePreset[] = ['voice_pro', 'studio', 'natural']
     return {
-      videoPreset: validVideo.includes(p.videoPreset as VideoQualityPreset) ? (p.videoPreset as VideoQualityPreset) : 'max',
+      videoPreset: validVideo.includes(p.videoPreset as VideoQualityPreset) ? (p.videoPreset as VideoQualityPreset) : 'auto',
       audioMode: validAudio.includes(p.audioMode as AudioModePreset) ? (p.audioMode as AudioModePreset) : 'voice_pro',
       autoGainControl: p.autoGainControl !== false,
       highPassFilter: p.highPassFilter !== false,
@@ -57,11 +57,12 @@ export function saveCallQualityPrefs(prefs: CallQualityPrefs) {
   try { localStorage.setItem(CALL_QUALITY_KEY, JSON.stringify(prefs)) } catch { /* ignore */ }
 }
 
-const VIDEO_PROFILES: Record<VideoQualityPreset, { width: number; height: number; fps: number; maxBitrate: number; minBitrate: number; startBitrate: number }> = {
-  max:   { width: 3840, height: 2160, fps: 60, maxBitrate: 8_000_000, minBitrate: 600_000, startBitrate: 2_500_000 },
-  '1080p': { width: 1920, height: 1080, fps: 60, maxBitrate: 4_500_000, minBitrate: 450_000, startBitrate: 1_800_000 },
-  '720p':  { width: 1280, height: 720,  fps: 30, maxBitrate: 2_200_000, minBitrate: 300_000, startBitrate: 1_000_000 },
-  '480p':  { width: 854,  height: 480,  fps: 30, maxBitrate: 900_000,   minBitrate: 150_000, startBitrate: 500_000 },
+export const VIDEO_PROFILES: Record<VideoQualityPreset, { width: number; height: number; fps: number; maxBitrate: number; minBitrate: number; startBitrate: number; degradation: RTCDegradationPreference }> = {
+  auto:    { width: 1280, height: 720,  fps: 30, maxBitrate: 1_500_000, minBitrate: 200_000, startBitrate: 700_000,   degradation: 'balanced' },
+  smooth:  { width: 854,  height: 480,  fps: 24, maxBitrate: 650_000,   minBitrate: 120_000, startBitrate: 350_000,   degradation: 'maintain-framerate' },
+  '720p':  { width: 1280, height: 720,  fps: 30, maxBitrate: 1_800_000, minBitrate: 250_000, startBitrate: 900_000,   degradation: 'balanced' },
+  '1080p': { width: 1920, height: 1080, fps: 30, maxBitrate: 2_800_000, minBitrate: 350_000, startBitrate: 1_200_000, degradation: 'balanced' },
+  max:     { width: 1920, height: 1080, fps: 30, maxBitrate: 4_000_000, minBitrate: 400_000, startBitrate: 1_500_000, degradation: 'balanced' },
 }
 
 export async function captureBestVideoStream(
@@ -117,7 +118,7 @@ export async function captureBestVideoStream(
       if ('contentHint' in track) track.contentHint = 'motion'
     } catch { /* ignore */ }
 
-    // For "max", inspect camera's reported max capabilities and push it to the exact top mode
+    // Only push to max hardware caps on explicit "max" preset
     if (preset === 'max' && typeof track.getCapabilities === 'function') {
       try {
         const caps = track.getCapabilities() as MediaTrackCapabilities & {
@@ -125,17 +126,14 @@ export async function captureBestVideoStream(
           height?: { max?: number }
           frameRate?: { max?: number }
         }
-        const cur = track.getSettings()
-        const maxW = caps.width?.max
-        const maxH = caps.height?.max
-        const maxFps = caps.frameRate?.max ? Math.min(60, Math.round(caps.frameRate.max)) : 60
-        if (maxW && maxH && ((cur.width || 0) < maxW || (cur.height || 0) < maxH || (cur.frameRate || 0) < Math.min(30, maxFps))) {
-          await track.applyConstraints({
-            width: { ideal: maxW },
-            height: { ideal: maxH },
-            frameRate: { ideal: maxFps },
-          })
-        }
+        const maxW = Math.min(1920, caps.width?.max || 1920)
+        const maxH = Math.min(1080, caps.height?.max || 1080)
+        const maxFps = caps.frameRate?.max ? Math.min(30, Math.round(caps.frameRate.max)) : 30
+        await track.applyConstraints({
+          width: { ideal: maxW },
+          height: { ideal: maxH },
+          frameRate: { ideal: maxFps },
+        })
       } catch { /* driver declined max push; keep captured stream */ }
     }
   }
@@ -381,7 +379,7 @@ export function createVoiceEnhancer(
       // Soft expander floor (-32 dB) feels completely natural instead of dead silence
       const floorGain = activePrefs.audioMode === 'studio' ? 0.14 : 0.04
       gateGain.gain.setTargetAtTime(gateOpen ? 1.0 : floorGain, ctx.currentTime, gateOpen ? 0.008 : 0.11)
-    }, 25)
+    }, 40)
 
     const processedTrack = dest.stream.getAudioTracks()[0]
     if (!processedTrack) {
@@ -421,32 +419,25 @@ export async function optimizeVideoSender(
 ) {
   if (!sender) return
 
-  // Prefer universally supported hardware-accelerated codecs (H264/VP9/VP8 before AV1)
-  // so cross-device calls (Windows/Mac/Android/iPhone) negotiate smoothly without stalls.
+  // Prefer hardware-accelerated H.264 & VP8 first on all devices for smooth,
+  // low-CPU, low-latency calling across Windows/Mac/Android/iPhone & TURN relays.
   if (peer && typeof RTCRtpSender.getCapabilities === 'function') {
     try {
       const transceiver = peer.getTransceivers().find(t => t.sender === sender)
       if (transceiver && typeof transceiver.setCodecPreferences === 'function') {
         const caps = RTCRtpSender.getCapabilities('video')
         if (caps?.codecs?.length) {
-          const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
           const score = (mime: string, sdpFmtp?: string) => {
             const m = mime.toLowerCase()
-            if (isMobile) {
-              if (m === 'video/h264') return sdpFmtp?.includes('profile-level-id=42e01f') ? 100 : 94
-              if (m === 'video/vp8') return 88
-              if (m === 'video/vp9') return 80
-              if (m === 'video/av1') return 60
-              return 10
-            }
-            if (m === 'video/vp9') return sdpFmtp?.includes('profile-id=0') ? 96 : 90
             if (m === 'video/h264') {
+              if (sdpFmtp?.includes('profile-level-id=42e01f')) return 100
+              if (sdpFmtp?.includes('profile-level-id=4d')) return 96
               if (sdpFmtp?.includes('profile-level-id=64')) return 92
-              if (sdpFmtp?.includes('profile-level-id=4d')) return 88
-              return 84
+              return 88
             }
-            if (m === 'video/vp8') return 72
-            if (m === 'video/av1') return 65
+            if (m === 'video/vp8') return 84
+            if (m === 'video/vp9') return sdpFmtp?.includes('profile-id=0') ? 76 : 70
+            if (m === 'video/av1') return 55
             return 10
           }
           const mediaCodecs = caps.codecs.filter(c => !/^video\/(rtx|red|ulpfec|flexfec)/i.test(c.mimeType))
@@ -459,8 +450,8 @@ export async function optimizeVideoSender(
   }
 
   const profile = isScreenShare
-    ? { maxBitrate: 6_000_000, fps: 30 }
-    : { maxBitrate: VIDEO_PROFILES[preset].maxBitrate, fps: VIDEO_PROFILES[preset].fps }
+    ? { maxBitrate: 3_000_000, fps: 24, degradation: 'maintain-resolution' as RTCDegradationPreference }
+    : VIDEO_PROFILES[preset]
 
   try {
     const params = sender.getParameters()
@@ -472,9 +463,36 @@ export async function optimizeVideoSender(
     params.encodings[0].scaleResolutionDownBy = 1
     params.encodings[0].networkPriority = 'high'
     ;(params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority = 'high'
-    params.degradationPreference = isScreenShare ? 'maintain-resolution' : preset === 'max' || preset === '1080p' ? 'maintain-resolution' : 'balanced'
+    params.degradationPreference = profile.degradation
     await sender.setParameters(params)
   } catch { /* partial WebRTC parameter support */ }
+}
+
+/**
+ * Dynamically adapts outgoing video bitrate/framerate/scale in real time
+ * (used when routed over a free TURN relay or when RTT/packet loss spikes).
+ */
+export async function adaptVideoSender(
+  sender: RTCRtpSender | undefined,
+  opts: { maxBitrate: number; maxFramerate: number; scaleResolutionDownBy?: number },
+) {
+  if (!sender) return
+  try {
+    const params = sender.getParameters()
+    if (!params.encodings || params.encodings.length === 0) return
+    const enc = params.encodings[0]
+    const nextScale = opts.scaleResolutionDownBy ?? 1
+    if (
+      enc.maxBitrate === opts.maxBitrate &&
+      enc.maxFramerate === opts.maxFramerate &&
+      (enc.scaleResolutionDownBy ?? 1) === nextScale
+    ) return
+    enc.maxBitrate = opts.maxBitrate
+    enc.maxFramerate = opts.maxFramerate
+    enc.scaleResolutionDownBy = nextScale
+    params.degradationPreference = 'maintain-framerate'
+    await sender.setParameters(params)
+  } catch { /* ignore */ }
 }
 
 /**
@@ -490,7 +508,7 @@ export async function optimizeAudioSender(
     if (!params.encodings || params.encodings.length === 0) {
       params.encodings = [{}]
     }
-    params.encodings[0].maxBitrate = audioMode === 'studio' ? 128_000 : audioMode === 'voice_pro' ? 96_000 : 64_000
+    params.encodings[0].maxBitrate = audioMode === 'studio' ? 96_000 : audioMode === 'voice_pro' ? 64_000 : 48_000
     params.encodings[0].networkPriority = 'high'
     ;(params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority = 'high'
     await sender.setParameters(params)
@@ -498,15 +516,13 @@ export async function optimizeAudioSender(
 }
 
 /**
- * Enhances SDP for HD Opus audio (FEC, high bitrate, stereo in studio mode)
- * and healthy initial/max video bitrates so calls start sharp immediately
- * instead of ramping slowly from blurry low resolution.
+ * Enhances SDP for crisp, low-bandwidth Opus audio (FEC, DTX during silence).
  */
 export function enhanceSdpQuality(sdp: string | undefined, prefs: CallQualityPrefs): string {
   if (!sdp) return ''
   const lines = sdp.split(/\r?\n/)
   const isStudio = prefs.audioMode === 'studio'
-  const opusBitrate = isStudio ? 128000 : prefs.audioMode === 'voice_pro' ? 96000 : 64000
+  const opusBitrate = isStudio ? 96000 : prefs.audioMode === 'voice_pro' ? 64000 : 48000
 
   let section: 'audio' | 'video' | 'other' = 'other'
   let opusPt = ''
@@ -545,7 +561,7 @@ export function enhanceSdpQuality(sdp: string | undefined, prefs: CallQualityPre
   const opusAdds: Record<string, string> = {
     minptime: '10',
     useinbandfec: '1',
-    usedtx: '0',
+    usedtx: isStudio ? '0' : '1',
     maxaveragebitrate: String(opusBitrate),
     'sprop-maxcapturerate': '48000',
     ...(isStudio ? { stereo: '1', 'sprop-stereo': '1' } : {}),

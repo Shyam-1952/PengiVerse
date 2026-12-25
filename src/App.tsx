@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUp, BarChart3, Bell, BellOff, Brush, CalendarHeart, Cam
 import { CallLogModal, type CallLogEntry } from './CallLogModal'
 import { CameraCaptureModal } from './CameraCaptureModal'
 import {
+  adaptVideoSender,
   captureBestAudioStream,
   captureBestVideoStream,
   createVoiceEnhancer,
@@ -11,6 +12,7 @@ import {
   optimizeAudioSender,
   optimizeVideoSender,
   saveCallQualityPrefs,
+  VIDEO_PROFILES,
   type AudioModePreset,
   type CallQualityPrefs,
   type VideoQualityPreset,
@@ -3280,10 +3282,7 @@ function App() {
         const track = videoSender.track
         if (track && typeof track.applyConstraints === 'function') {
           try {
-            const dims = next.videoPreset === 'max' ? { width: 3840, height: 2160, fps: 60 }
-              : next.videoPreset === '1080p' ? { width: 1920, height: 1080, fps: 60 }
-                : next.videoPreset === '720p' ? { width: 1280, height: 720, fps: 30 }
-                  : { width: 854, height: 480, fps: 30 }
+            const dims = VIDEO_PROFILES[next.videoPreset]
             await track.applyConstraints({
               width: { ideal: dims.width },
               height: { ideal: dims.height },
@@ -4276,7 +4275,19 @@ function App() {
             })
             const lossPct = packets + packetLoss > 0 ? Math.round((packetLoss / (packets + packetLoss)) * 100) : 0
             setCallStats({ rttMs, bitrateKbps, audioBitrateKbps, packetLossPct: lossPct, resolution, recvResolution, fps, codec, route })
-            if (lossPct > 10 || (rttMs !== null && rttMs > 400)) {
+            const isConstrained = lossPct > 5 || (rttMs !== null && rttMs > 280)
+            const isTurn = route === 'TURN relay'
+            const liveVideoSender = peer.getSenders().find(s => s.track?.kind === 'video')
+            if (callQualityPrefsRef.current.videoPreset === 'auto' && liveVideoSender?.track?.contentHint !== 'detail') {
+              if (isConstrained) {
+                adaptVideoSender(liveVideoSender, { maxBitrate: 450_000, maxFramerate: 20, scaleResolutionDownBy: 2 })
+              } else if (isTurn) {
+                adaptVideoSender(liveVideoSender, { maxBitrate: 850_000, maxFramerate: 24, scaleResolutionDownBy: 1.5 })
+              } else if (rttMs !== null && rttMs < 180 && lossPct <= 2) {
+                adaptVideoSender(liveVideoSender, { maxBitrate: 1_500_000, maxFramerate: 30, scaleResolutionDownBy: 1 })
+              }
+            }
+            if (lossPct > 8 || (rttMs !== null && rttMs > 350)) {
               setConnectionQuality('Poor')
               setPoorNetworkVideoPrompt(true)
             } else {
@@ -5140,9 +5151,12 @@ function App() {
             {showCallStats && <CallStatsOverlay stats={callStats} onClose={() => setShowCallStats(false)} />}
             {poorNetworkVideoPrompt && callMode === 'video' && (
               <div className="poor-net-pill">
-                <span>Weak connection detected</span>
+                <span>Slow connection</span>
+                <button type="button" onClick={() => { updateCallQualityPref({ videoPreset: 'smooth' }); setPoorNetworkVideoPrompt(false) }}>
+                  Smooth 480p
+                </button>
                 <button type="button" onClick={() => { streamRef.current?.getVideoTracks().forEach(t => { t.enabled = false }); setCameraEnabled(false); setCallMode('audio'); setPoorNetworkVideoPrompt(false) }}>
-                  Switch to Audio
+                  Audio only
                 </button>
               </div>
             )}
@@ -6235,10 +6249,11 @@ function App() {
                 value={callQualityPrefs.videoPreset}
                 onChange={e => updateCallQualityPref({ videoPreset: e.target.value as VideoQualityPreset })}
               >
-                <option value="max">Max — Best camera output (up to 4K · 60fps)</option>
-                <option value="1080p">Full HD (1080p · 60fps)</option>
-                <option value="720p">Balanced HD (720p · 30fps)</option>
-                <option value="480p">Data Saver (480p · 30fps)</option>
+                <option value="auto">Smart Smooth — Auto-adaptive (Recommended, zero lag)</option>
+                <option value="smooth">Ultra Smooth (480p · 24fps, best for mobile / TURN)</option>
+                <option value="720p">Crisp HD (720p · 30fps)</option>
+                <option value="1080p">Full HD (1080p · 30fps, fast Wi-Fi)</option>
+                <option value="max">Max HD (1080p · 30fps · 4 Mbps, fast Wi-Fi)</option>
               </select>
             </div>
             <div className="setting-group">
