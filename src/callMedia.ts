@@ -10,11 +10,12 @@ export type CallQualityPrefs = {
   voiceClarityEq: boolean
   compressor: boolean
   mirrorSelf: boolean
+  mirrorRemote: boolean
   vividVideo: boolean
   fitMode: 'contain' | 'cover'
 }
 
-const CALL_QUALITY_KEY = 'pengiverse-call-quality-prefs-v2'
+const CALL_QUALITY_KEY = 'pengiverse-call-quality-prefs-v3'
 
 export const DEFAULT_CALL_QUALITY_PREFS: CallQualityPrefs = {
   videoPreset: 'auto',
@@ -25,6 +26,7 @@ export const DEFAULT_CALL_QUALITY_PREFS: CallQualityPrefs = {
   voiceClarityEq: true,
   compressor: true,
   mirrorSelf: true,
+  mirrorRemote: true,
   vividVideo: true,
   fitMode: 'contain',
 }
@@ -45,6 +47,7 @@ export function loadCallQualityPrefs(): CallQualityPrefs {
       voiceClarityEq: p.voiceClarityEq !== false,
       compressor: p.compressor !== false,
       mirrorSelf: p.mirrorSelf !== false,
+      mirrorRemote: p.mirrorRemote !== false,
       vividVideo: p.vividVideo !== false,
       fitMode: p.fitMode === 'cover' ? 'cover' : 'contain',
     }

@@ -1759,9 +1759,9 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
   }
   .call-controls {
     bottom:max(10px, env(safe-area-inset-bottom));
-    max-width:calc(100% - 16px);
+    max-width:calc(100% - 14px);
     height:56px;
-    gap:5px;
+    gap:6px;
     padding:7px 9px;
     overflow-x:auto;
     justify-content:safe center;
@@ -1770,13 +1770,14 @@ body, :root { color: var(--fuv-text); background: var(--fuv-bg); }
   }
   .call-controls::-webkit-scrollbar { display:none; }
   .call-controls button {
-    flex:0 0 40px;
-    width:40px;
-    min-width:40px;
-    height:40px;
-    min-height:40px;
+    flex:0 0 39px;
+    width:39px;
+    min-width:39px;
+    height:39px;
+    min-height:39px;
   }
-  .call-controls button.end-call { flex-basis:48px; width:48px; }
+  .call-controls button.end-call { flex-basis:46px; width:46px; }
+  .call-controls button.mobile-call-primary { flex-shrink:0; }
   .recording-badge { top:calc(58px + env(safe-area-inset-top)); right:8px; }
   .incoming-call {
     width:calc(100% - 20px);
