@@ -421,24 +421,33 @@ export async function optimizeVideoSender(
 ) {
   if (!sender) return
 
-  // Prefer modern high-efficiency codecs on video transceiver (AV1 -> VP9 -> H264)
+  // Prefer universally supported hardware-accelerated codecs (H264/VP9/VP8 before AV1)
+  // so cross-device calls (Windows/Mac/Android/iPhone) negotiate smoothly without stalls.
   if (peer && typeof RTCRtpSender.getCapabilities === 'function') {
     try {
       const transceiver = peer.getTransceivers().find(t => t.sender === sender)
       if (transceiver && typeof transceiver.setCodecPreferences === 'function') {
         const caps = RTCRtpSender.getCapabilities('video')
         if (caps?.codecs?.length) {
+          const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
           const score = (mime: string, sdpFmtp?: string) => {
             const m = mime.toLowerCase()
-            if (m === 'video/av1') return 100
-            if (m === 'video/vp9') return sdpFmtp?.includes('profile-id=0') ? 92 : 88
-            if (m === 'video/h264') {
-              if (sdpFmtp?.includes('profile-level-id=64')) return 84 // High profile
-              if (sdpFmtp?.includes('profile-level-id=4d')) return 80 // Main profile
-              return 74
+            if (isMobile) {
+              if (m === 'video/h264') return sdpFmtp?.includes('profile-level-id=42e01f') ? 100 : 94
+              if (m === 'video/vp8') return 88
+              if (m === 'video/vp9') return 80
+              if (m === 'video/av1') return 60
+              return 10
             }
-            if (m === 'video/vp8') return 60
-            return 10 // keep rtx/red/ulpfec ordered right behind
+            if (m === 'video/vp9') return sdpFmtp?.includes('profile-id=0') ? 96 : 90
+            if (m === 'video/h264') {
+              if (sdpFmtp?.includes('profile-level-id=64')) return 92
+              if (sdpFmtp?.includes('profile-level-id=4d')) return 88
+              return 84
+            }
+            if (m === 'video/vp8') return 72
+            if (m === 'video/av1') return 65
+            return 10
           }
           const mediaCodecs = caps.codecs.filter(c => !/^video\/(rtx|red|ulpfec|flexfec)/i.test(c.mimeType))
           const helperCodecs = caps.codecs.filter(c => /^video\/(rtx|red|ulpfec|flexfec)/i.test(c.mimeType))
@@ -496,13 +505,11 @@ export async function optimizeAudioSender(
 export function enhanceSdpQuality(sdp: string | undefined, prefs: CallQualityPrefs): string {
   if (!sdp) return ''
   const lines = sdp.split(/\r?\n/)
-  const profile = VIDEO_PROFILES[prefs.videoPreset]
   const isStudio = prefs.audioMode === 'studio'
   const opusBitrate = isStudio ? 128000 : prefs.audioMode === 'voice_pro' ? 96000 : 64000
 
   let section: 'audio' | 'video' | 'other' = 'other'
   let opusPt = ''
-  const videoPts = new Set<string>()
   const out: string[] = []
 
   for (const line of lines) {
@@ -513,15 +520,11 @@ export function enhanceSdpQuality(sdp: string | undefined, prefs: CallQualityPre
     if (section === 'audio') {
       const m = /^a=rtpmap:(\d+)\s+opus\/48000/i.exec(line)
       if (m) opusPt = m[1]
-    } else if (section === 'video') {
-      const m = /^a=rtpmap:(\d+)\s+(VP9|AV1|H264|VP8)\//i.exec(line)
-      if (m) videoPts.add(m[1])
     }
   }
 
   section = 'other'
   let sawOpusFmtp = false
-  const sawVideoFmtp = new Set<string>()
 
   const upsertFmtp = (existing: string, additions: Record<string, string>) => {
     const map = new Map<string, string>()
@@ -545,12 +548,7 @@ export function enhanceSdpQuality(sdp: string | undefined, prefs: CallQualityPre
     usedtx: '0',
     maxaveragebitrate: String(opusBitrate),
     'sprop-maxcapturerate': '48000',
-    ...(isStudio ? { stereo: '1', 'sprop-stereo': '1' } : { stereo: '0' }),
-  }
-  const videoAdds: Record<string, string> = {
-    'x-google-min-bitrate': String(Math.round(profile.minBitrate / 1000)),
-    'x-google-start-bitrate': String(Math.round(profile.startBitrate / 1000)),
-    'x-google-max-bitrate': String(Math.round(profile.maxBitrate / 1000)),
+    ...(isStudio ? { stereo: '1', 'sprop-stereo': '1' } : {}),
   }
 
   for (let i = 0; i < lines.length; i++) {
@@ -565,34 +563,14 @@ export function enhanceSdpQuality(sdp: string | undefined, prefs: CallQualityPre
       out.push(`a=fmtp:${opusPt} ${upsertFmtp(raw, opusAdds)}`)
       continue
     }
-    if (section === 'video') {
-      const m = /^a=fmtp:(\d+)\s+(.*)$/.exec(line)
-      if (m && videoPts.has(m[1])) {
-        sawVideoFmtp.add(m[1])
-        out.push(`a=fmtp:${m[1]} ${upsertFmtp(m[2], videoAdds)}`)
-        continue
-      }
-    }
 
     out.push(line)
 
     if (section === 'audio' && opusPt && !sawOpusFmtp && line.startsWith(`a=rtpmap:${opusPt} `)) {
-      // Append fmtp if none existed in the SDP yet
       const nextHasFmtp = lines.slice(i + 1).some(l => l.startsWith(`a=fmtp:${opusPt} `))
       if (!nextHasFmtp) {
         sawOpusFmtp = true
         out.push(`a=fmtp:${opusPt} ${upsertFmtp('', opusAdds)}`)
-      }
-    }
-    if (section === 'video') {
-      const m = /^a=rtpmap:(\d+)\s+(VP9|AV1|H264|VP8)\//i.exec(line)
-      if (m && !sawVideoFmtp.has(m[1])) {
-        const pt = m[1]
-        const nextHasFmtp = lines.slice(i + 1).some(l => l.startsWith(`a=fmtp:${pt} `))
-        if (!nextHasFmtp) {
-          sawVideoFmtp.add(pt)
-          out.push(`a=fmtp:${pt} ${upsertFmtp('', videoAdds)}`)
-        }
       }
     }
   }

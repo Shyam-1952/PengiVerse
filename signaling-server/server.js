@@ -902,6 +902,61 @@ const publicTurnServers = () => {
   }))
 }
 
+let cachedDynamicTurn = { servers: [], expiresAt: 0 }
+const isDynamicTurnConfigured = () => Boolean(
+  (process.env.METERED_TURN_DOMAIN && process.env.METERED_TURN_API_KEY) ||
+  (process.env.CLOUDFLARE_TURN_KEY_ID && process.env.CLOUDFLARE_TURN_API_TOKEN),
+)
+
+const resolveTurnServers = async () => {
+  const staticServers = publicTurnServers()
+  if (staticServers.length > 0) return staticServers
+  if (cachedDynamicTurn.servers.length > 0 && Date.now() < cachedDynamicTurn.expiresAt) {
+    return cachedDynamicTurn.servers
+  }
+  const cfKeyId = (process.env.CLOUDFLARE_TURN_KEY_ID || '').trim()
+  const cfToken = (process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim()
+  if (cfKeyId && cfToken) {
+    try {
+      const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cfToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ttl: 86400 }),
+      })
+      if (r.ok) {
+        const data = await r.json()
+        const list = Array.isArray(data?.iceServers) ? data.iceServers : data?.iceServers ? [data.iceServers] : []
+        if (list.length > 0) {
+          cachedDynamicTurn = { servers: list, expiresAt: Date.now() + 60 * 60 * 1000 }
+          return list
+        }
+      }
+    } catch (err) {
+      console.warn('Cloudflare TURN fetch failed:', err.message)
+    }
+  }
+  const meteredDomain = (process.env.METERED_TURN_DOMAIN || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  const meteredKey = (process.env.METERED_TURN_API_KEY || '').trim()
+  if (meteredDomain && meteredKey) {
+    try {
+      const host = meteredDomain.includes('.') ? meteredDomain : `${meteredDomain}.metered.live`
+      const r = await fetch(`https://${host}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`)
+      if (r.ok) {
+        const list = await r.json()
+        if (Array.isArray(list) && list.length > 0) {
+          cachedDynamicTurn = { servers: list, expiresAt: Date.now() + 60 * 60 * 1000 }
+          return list
+        }
+      }
+    } catch (err) {
+      console.warn('Metered TURN fetch failed:', err.message)
+    }
+  }
+  return []
+}
+
+const isTurnConfigured = () => publicTurnServers().length > 0 || isDynamicTurnConfigured()
+
 const sanitizeDeviceLabel = raw => {
   if (typeof raw !== 'string') return 'Unknown device'
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48)
@@ -1046,7 +1101,7 @@ const server = http.createServer(async (req, res) => {
       driveEnabled: drive.isEnabled(),
       pushEnabled,
       emailOtpEnabled: gmail.isEnabled(),
-      turnEnabled: publicTurnServers().length > 0,
+      turnEnabled: isTurnConfigured(),
     })
     return
   }
@@ -1209,6 +1264,15 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/sessions') {
       sendJson(res, 200, { sessions: publicSessionsForUser(session.user) })
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/ice-servers') {
+      const turnServers = await resolveTurnServers()
+      sendJson(res, 200, {
+        turnEnabled: turnServers.length > 0,
+        iceServers: turnServers,
+      })
       return
     }
 
@@ -2063,7 +2127,7 @@ wss.on('connection', (socket, req) => {
       }
       saveLocalProfiles()
       const token = createSessionToken(user, account.role)
-      const turnServers = publicTurnServers()
+      const turnServers = await resolveTurnServers()
       send(socket, {
         type: 'registered',
         user,

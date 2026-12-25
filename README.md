@@ -50,7 +50,9 @@ Set `VITE_SIGNALING_URL=ws://localhost:8080` in `.env` for local development.
   - `ALLOWED_ORIGINS` *(comma-separated extra origins; `https://shyam-1952.github.io` and `localhost`/`127.0.0.1` are allowed by default)*
   - `MAX_MEDIA_UPLOAD_BYTES` *(defaults to `104857600` = 100 MB)*
   - `MAX_WATCH_UPLOAD_BYTES` *(defaults to `2147483648` = 2 GB)*
-  - `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` *(optional runtime TURN relay, e.g. Metered Open Relay 20 GB/mo free or Cloudflare Realtime TURN 1 TB/mo free — no frontend rebuild required)*
+  - `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` *(optional static TURN relay — no frontend rebuild required)*
+  - `METERED_TURN_DOMAIN`, `METERED_TURN_API_KEY` *(optional Metered Open Relay 20 GB/mo free — auto-fetches UDP/TCP/TLS 443 credentials)*
+  - `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN` *(optional Cloudflare Realtime TURN 1 TB/mo free — auto-generates ephemeral credentials)*
 
 ## Keep Render Free Tier Awake (24/7 Scheduled Messages & Instant Login)
 

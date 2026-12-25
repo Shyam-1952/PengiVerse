@@ -329,6 +329,7 @@ function getIceServers(extraServers?: RTCIceServer[]): RTCIceServer[] {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
   ]
   const turnUrl = (import.meta as any).env?.VITE_TURN_URL
@@ -345,6 +346,23 @@ function getIceServers(extraServers?: RTCIceServer[]): RTCIceServer[] {
     servers.push(...extraServers)
   }
   return servers
+}
+
+async function applySafeLocalDescription(
+  peer: RTCPeerConnection,
+  desc: RTCSessionDescriptionInit,
+  tunedSdp: string,
+): Promise<string> {
+  if (tunedSdp && tunedSdp !== desc.sdp) {
+    try {
+      await peer.setLocalDescription({ type: desc.type, sdp: tunedSdp })
+      return peer.localDescription?.sdp || tunedSdp
+    } catch (err) {
+      console.warn('Tuned SDP rejected, falling back to native SDP:', err)
+    }
+  }
+  await peer.setLocalDescription(desc)
+  return peer.localDescription?.sdp || desc.sdp || ''
 }
 
 function partnerOfUser(username: 'Shyam' | 'Penguin'): 'Shyam' | 'Penguin' {
@@ -437,8 +455,12 @@ function App() {
   const [stickerPack, setStickerPack] = useState<'mine' | 'penguins' | 'hearts' | 'cozy'>('penguins')
   const [stickerSearch, setStickerSearch] = useState('')
   const [showCallStats, setShowCallStats] = useState(false)
-  const [callStats, setCallStats] = useState<CallLiveStats>({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '' })
+  const [callStats, setCallStats] = useState<CallLiveStats>({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '', route: '' })
   const [poorNetworkVideoPrompt, setPoorNetworkVideoPrompt] = useState(false)
+  const iceRestartTimerRef = useRef<number | null>(null)
+  const iceRestartAttemptsRef = useRef(0)
+  const lastIceRestartAtRef = useRef(0)
+  const turnEnabledRef = useRef(false)
   const lastBytesRef = useRef<{ bytes: number; ts: number }>({ bytes: 0, ts: 0 })
   const lastAudioBytesRef = useRef<{ bytes: number; ts: number }>({ bytes: 0, ts: 0 })
   const [callQualityPrefs, setCallQualityPrefs] = useState<CallQualityPrefs>(loadCallQualityPrefs)
@@ -652,6 +674,9 @@ function App() {
         const data = await res.json().catch(() => null)
         if (data && typeof data.emailOtpEnabled === 'boolean') {
           setEmailOtpEnabled(data.emailOtpEnabled)
+        }
+        if (data && typeof data.turnEnabled === 'boolean') {
+          turnEnabledRef.current = data.turnEnabled
         }
       })
       .catch(() => undefined)
@@ -1300,7 +1325,10 @@ function App() {
           setSigningIn(false)
           if (typeof message.socketId === 'string') setCurrentSocketId(message.socketId)
           if (Array.isArray(message.sessions)) setActiveSessions(message.sessions)
-          if (Array.isArray(message.iceServers)) serverIceServersRef.current = message.iceServers
+          if (Array.isArray(message.iceServers)) {
+            serverIceServersRef.current = message.iceServers
+            if (message.iceServers.length > 0) turnEnabledRef.current = true
+          }
           const resolvedRole: Role = message.role === 'Administrator' || message.role === 'Standard User'
             ? message.role
             : ACCOUNTS[canonicalUser].role
@@ -1928,11 +1956,13 @@ function App() {
             const peer = peerRef.current
             if (message.mode === 'video') setCallMode('video')
             await peer.setRemoteDescription(new RTCSessionDescription(message.offer))
+            await flushPendingIce(peer)
             const answer = await peer.createAnswer()
             const tunedSdp = enhanceSdpQuality(answer.sdp, callQualityPrefsRef.current)
-            await peer.setLocalDescription({ type: answer.type, sdp: tunedSdp })
-            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, callId: activeCallIdRef.current ?? undefined, answer: { type: answer.type, sdp: tunedSdp } }))
-          } catch {
+            const finalSdp = await applySafeLocalDescription(peer, answer, tunedSdp)
+            currentSocket.send(JSON.stringify({ type: 'answer', to: message.from, callId: activeCallIdRef.current ?? undefined, answer: { type: answer.type, sdp: finalSdp } }))
+          } catch (err) {
+            console.warn('call_upgrade/ICE restart failed:', err)
             setCallStatus('Could not switch call mode')
           }
           return
@@ -3929,6 +3959,29 @@ function App() {
 
     try {
       const qualityPrefs = callQualityPrefsRef.current
+
+      // Fetch fresh ICE/TURN servers before each call (fast 2.5s timeout)
+      let activeIceServers = serverIceServersRef.current
+      if (apiBaseRef.current && sessionTokenRef.current) {
+        try {
+          const ctrl = new AbortController()
+          const to = window.setTimeout(() => ctrl.abort(), 2500)
+          const r = await fetch(`${apiBaseRef.current}/api/ice-servers`, {
+            headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+            signal: ctrl.signal,
+          })
+          window.clearTimeout(to)
+          if (r.ok) {
+            const data = await r.json()
+            if (typeof data.turnEnabled === 'boolean') turnEnabledRef.current = data.turnEnabled
+            if (Array.isArray(data.iceServers)) {
+              activeIceServers = data.iceServers
+              serverIceServersRef.current = data.iceServers
+            }
+          }
+        } catch { /* fall back to cached servers */ }
+      }
+
       const rawAudioStream = await captureBestAudioStream(selectedMicrophone || undefined, audioPrefs, qualityPrefs)
       rawAudioStream.getAudioTracks().forEach(track => { track.enabled = micEnabled })
       rawAudioStreamRef.current = rawAudioStream
@@ -3941,25 +3994,72 @@ function App() {
       const combinedLocal = new MediaStream()
       if (outgoingAudioTrack) combinedLocal.addTrack(outgoingAudioTrack)
 
+      let activeMode: 'video' | 'audio' = effectiveMode
       if (effectiveMode === 'video') {
-        const videoStream = await captureBestVideoStream(selectedCamera || undefined, qualityPrefs.videoPreset)
-        videoStream.getVideoTracks().forEach(track => {
-          track.enabled = cameraEnabled
-          combinedLocal.addTrack(track)
-        })
+        try {
+          const videoStream = await captureBestVideoStream(selectedCamera || undefined, qualityPrefs.videoPreset)
+          videoStream.getVideoTracks().forEach(track => {
+            track.enabled = cameraEnabled
+            combinedLocal.addTrack(track)
+          })
+        } catch (camErr) {
+          console.warn('Camera unavailable, continuing as audio-only:', camErr)
+          activeMode = 'audio'
+          setCallMode('audio')
+          setCameraEnabled(false)
+          setDeliveryError('Camera unavailable — continuing with audio only.')
+        }
       }
 
       const stream = combinedLocal
       streamRef.current = stream
       setLocalStream(stream)
 
-      const peer = new RTCPeerConnection({ iceServers: getIceServers(serverIceServersRef.current) })
+      const peer = new RTCPeerConnection({
+        iceServers: getIceServers(activeIceServers),
+        iceCandidatePoolSize: 4,
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+        iceTransportPolicy: 'all',
+      })
       stream.getTracks().forEach(track => peer.addTrack(track, stream))
 
       const videoSender = peer.getSenders().find(s => s.track?.kind === 'video')
       const audioSender = peer.getSenders().find(s => s.track?.kind === 'audio')
       await optimizeVideoSender(videoSender, peer, qualityPrefs.videoPreset, false)
       await optimizeAudioSender(audioSender, qualityPrefs.audioMode)
+
+      const clearIceRestartTimer = () => {
+        if (iceRestartTimerRef.current !== null) {
+          window.clearTimeout(iceRestartTimerRef.current)
+          iceRestartTimerRef.current = null
+        }
+      }
+
+      const triggerIceRestart = async () => {
+        if (peerRef.current !== peer) return
+        if (peer.signalingState !== 'stable') return
+        const now = Date.now()
+        if (iceRestartAttemptsRef.current >= 2 || now - lastIceRestartAtRef.current < 6000) return
+        if (signalingRef.current?.readyState !== WebSocket.OPEN) return
+        iceRestartAttemptsRef.current += 1
+        lastIceRestartAtRef.current = now
+        setCallStatus(`Reconnecting… (attempt ${iceRestartAttemptsRef.current}/2)`)
+        try {
+          const restartOffer = await peer.createOffer({ iceRestart: true })
+          const tunedRestart = enhanceSdpQuality(restartOffer.sdp, callQualityPrefsRef.current)
+          const finalRestartSdp = await applySafeLocalDescription(peer, restartOffer, tunedRestart)
+          signalingRef.current.send(JSON.stringify({
+            type: 'call_upgrade',
+            to: partnerName,
+            callId: activeCallIdRef.current ?? callId,
+            mode: activeMode,
+            offer: { type: restartOffer.type, sdp: finalRestartSdp },
+          }))
+        } catch (err) {
+          console.warn('ICE restart offer failed:', err)
+        }
+      }
 
       peer.ontrack = event => {
         const combined = remoteStreamRef.current ?? new MediaStream()
@@ -3977,6 +4077,8 @@ function App() {
       peer.onconnectionstatechange = () => {
         const state = peer.connectionState
         if (state === 'connected') {
+          clearIceRestartTimer()
+          iceRestartAttemptsRef.current = 0
           setCallStatus('Connected')
           setConnectionStatus('Partner online')
           setConnectionQuality('Good')
@@ -3985,23 +4087,56 @@ function App() {
         } else if (state === 'disconnected') {
           setCallStatus('Reconnecting…')
           setConnectionQuality('Fair')
+          clearIceRestartTimer()
+          iceRestartTimerRef.current = window.setTimeout(() => {
+            if (peer.connectionState === 'disconnected' || peer.connectionState === 'failed') {
+              triggerIceRestart().catch(() => undefined)
+            }
+          }, 4000)
         } else if (state === 'failed') {
-          setCallStatus('Connection failed — check network or firewall')
           setConnectionQuality('Poor')
+          if (iceRestartAttemptsRef.current < 2) {
+            triggerIceRestart().catch(() => undefined)
+          } else if (!turnEnabledRef.current) {
+            setCallStatus('Network blocked direct call — TURN relay is not configured on Render')
+          } else {
+            setCallStatus('Connection failed — check network or firewall')
+          }
         } else if (state === 'closed') {
+          clearIceRestartTimer()
           setCallStatus('Call ended')
         }
       }
 
       peer.oniceconnectionstatechange = () => {
-        if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
+        const iceState = peer.iceConnectionState
+        if (iceState === 'connected' || iceState === 'completed') {
+          clearIceRestartTimer()
+          iceRestartAttemptsRef.current = 0
           setCallStatus('Connected')
           setConnectionQuality('Good')
-        }
-        if (peer.iceConnectionState === 'disconnected') setCallStatus('Reconnecting…')
-        if (peer.iceConnectionState === 'failed') {
-          setCallStatus('Connection failed — retrying…')
-          if (typeof peer.restartIce === 'function') peer.restartIce()
+        } else if (iceState === 'checking') {
+          clearIceRestartTimer()
+          iceRestartTimerRef.current = window.setTimeout(() => {
+            if (peer.iceConnectionState === 'checking') {
+              if (iceRestartAttemptsRef.current < 2) {
+                triggerIceRestart().catch(() => undefined)
+              } else if (!turnEnabledRef.current) {
+                setCallStatus('Network blocked direct call — TURN relay is not configured on Render')
+              }
+            }
+          }, 9000)
+        } else if (iceState === 'disconnected') {
+          setCallStatus('Reconnecting…')
+        } else if (iceState === 'failed') {
+          if (iceRestartAttemptsRef.current < 2) {
+            setCallStatus('Connection failed — retrying…')
+            triggerIceRestart().catch(() => undefined)
+          } else if (!turnEnabledRef.current) {
+            setCallStatus('Network blocked direct call — TURN relay is not configured on Render')
+          } else {
+            setCallStatus('Connection failed — check network or firewall')
+          }
         }
       }
 
@@ -4028,24 +4163,24 @@ function App() {
         }
         const answer = await peer.createAnswer()
         const tunedSdp = enhanceSdpQuality(answer.sdp, qualityPrefs)
-        await peer.setLocalDescription({ type: answer.type, sdp: tunedSdp })
+        const finalAnswerSdp = await applySafeLocalDescription(peer, answer, tunedSdp)
         signalingRef.current?.send(JSON.stringify({
           type: 'answer',
           to: partnerName,
           callId,
-          answer: { type: answer.type, sdp: tunedSdp },
+          answer: { type: answer.type, sdp: finalAnswerSdp },
         }))
       } else {
         pendingIceRef.current = []
         const offer = await peer.createOffer()
         const tunedSdp = enhanceSdpQuality(offer.sdp, qualityPrefs)
-        await peer.setLocalDescription({ type: offer.type, sdp: tunedSdp })
+        const finalOfferSdp = await applySafeLocalDescription(peer, offer, tunedSdp)
         signalingRef.current?.send(JSON.stringify({
           type: 'offer',
           to: partnerName,
           callId,
-          offer: { type: offer.type, sdp: tunedSdp },
-          mode: effectiveMode,
+          offer: { type: offer.type, sdp: finalOfferSdp },
+          mode: activeMode,
         }))
       }
 
@@ -4061,6 +4196,7 @@ function App() {
             let recvResolution = ''
             let fps: number | null = null
             let codec = ''
+            let route = ''
             let bitrateKbps: number | null = null
             let audioBitrateKbps: number | null = null
             const now = Date.now()
@@ -4070,10 +4206,19 @@ function App() {
                 packetLoss += report.packetsLost
                 packets += report.packetsReceived ?? 0
               }
-              if (report.type === 'candidate-pair' && report.state === 'succeeded' && typeof report.currentRoundTripTime === 'number') {
-                const rtt = report.currentRoundTripTime
-                rttMs = Math.round(rtt * 1000)
-                setConnectionQuality(rtt > 0.35 ? 'Poor' : rtt > 0.15 ? 'Fair' : 'Good')
+              if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+                if (typeof report.currentRoundTripTime === 'number') {
+                  const rtt = report.currentRoundTripTime
+                  rttMs = Math.round(rtt * 1000)
+                  setConnectionQuality(rtt > 0.35 ? 'Poor' : rtt > 0.15 ? 'Fair' : 'Good')
+                }
+                if (report.localCandidateId && report.remoteCandidateId) {
+                  const lc = stats.get(report.localCandidateId) as { candidateType?: string } | undefined
+                  const rc = stats.get(report.remoteCandidateId) as { candidateType?: string } | undefined
+                  if (lc?.candidateType === 'relay' || rc?.candidateType === 'relay') route = 'TURN relay'
+                  else if (lc?.candidateType === 'srflx' || rc?.candidateType === 'srflx') route = 'P2P (STUN)'
+                  else if (lc?.candidateType === 'host' && rc?.candidateType === 'host') route = 'Direct LAN'
+                }
               }
               if (report.type === 'outbound-rtp' && report.kind === 'video') {
                 if (report.frameWidth && report.frameHeight) resolution = `${report.frameWidth}×${report.frameHeight}`
@@ -4100,7 +4245,7 @@ function App() {
               }
             })
             const lossPct = packets + packetLoss > 0 ? Math.round((packetLoss / (packets + packetLoss)) * 100) : 0
-            setCallStats({ rttMs, bitrateKbps, audioBitrateKbps, packetLossPct: lossPct, resolution, recvResolution, fps, codec })
+            setCallStats({ rttMs, bitrateKbps, audioBitrateKbps, packetLossPct: lossPct, resolution, recvResolution, fps, codec, route })
             if (lossPct > 10 || (rttMs !== null && rttMs > 400)) {
               setConnectionQuality('Poor')
               setPoorNetworkVideoPrompt(true)
@@ -4112,6 +4257,11 @@ function App() {
         ;(window as any).__liquidCommQualityTimer = qualityTimer
       }
     } catch (error) {
+      console.error('startCall failed:', error)
+      if (iceRestartTimerRef.current !== null) {
+        window.clearTimeout(iceRestartTimerRef.current)
+        iceRestartTimerRef.current = null
+      }
       voiceEnhancerRef.current?.dispose()
       voiceEnhancerRef.current = null
       rawAudioStreamRef.current?.getTracks().forEach(track => track.stop())
@@ -4123,8 +4273,13 @@ function App() {
       setLocalStream(null)
       pendingOfferRef.current = null
       pendingIceRef.current = []
-      setCallStatus(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Camera/microphone permission denied' : 'Camera or microphone unavailable')
-      setDeliveryError(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Camera/microphone permission was denied.' : 'Could not start call media.')
+      const detail = error instanceof DOMException && error.name === 'NotAllowedError'
+        ? 'Camera/microphone permission was denied.'
+        : error instanceof Error && error.message
+          ? `Could not start call: ${error.message}`
+          : 'Could not start call media.'
+      setCallStatus(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Camera/microphone permission denied' : 'Call failed to start')
+      setDeliveryError(detail)
       setCallActive(false)
     }
   }
@@ -4141,6 +4296,12 @@ function App() {
     if (notifyPeer && signalingRef.current?.readyState === WebSocket.OPEN && activeUser) {
       signalingRef.current.send(JSON.stringify({ type: 'call_end', to: partnerOfUser(activeUser.username), callId: endingCallId }))
     }
+    if (iceRestartTimerRef.current !== null) {
+      window.clearTimeout(iceRestartTimerRef.current)
+      iceRestartTimerRef.current = null
+    }
+    iceRestartAttemptsRef.current = 0
+    lastIceRestartAtRef.current = 0
     voiceEnhancerRef.current?.dispose()
     voiceEnhancerRef.current = null
     rawAudioStreamRef.current?.getTracks().forEach(track => track.stop())
@@ -4166,7 +4327,7 @@ function App() {
     setIncomingCall(false)
     setCallStatus(nextStatus)
     setConnectionQuality('Waiting')
-    setCallStats({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '' })
+    setCallStats({ rttMs: null, bitrateKbps: null, audioBitrateKbps: null, packetLossPct: null, resolution: '', recvResolution: '', fps: null, codec: '', route: '' })
     setLiveMicLevel(0)
     setCallSeconds(0)
     if ((window as any).__liquidCommQualityTimer) {
@@ -4209,13 +4370,13 @@ function App() {
       setCameraEnabled(true)
       const offer = await peer.createOffer()
       const tunedSdp = enhanceSdpQuality(offer.sdp, qualityPrefs)
-      await peer.setLocalDescription({ type: offer.type, sdp: tunedSdp })
+      const finalUpgradeSdp = await applySafeLocalDescription(peer, offer, tunedSdp)
       signalingRef.current?.send(JSON.stringify({
         type: 'call_upgrade',
         to: partnerOfUser(user.username),
         callId: activeCallIdRef.current ?? undefined,
         mode: 'video',
-        offer: { type: offer.type, sdp: tunedSdp },
+        offer: { type: offer.type, sdp: finalUpgradeSdp },
       }))
     } catch {
       setCallStatus('Could not enable camera for video upgrade')

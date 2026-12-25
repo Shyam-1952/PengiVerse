@@ -172,6 +172,7 @@ export type CallLiveStats = {
   recvResolution?: string
   fps?: number | null
   codec?: string
+  route?: string
 }
 
 export function CallStatsOverlay({
@@ -189,6 +190,7 @@ export function CallStatsOverlay({
       </div>
       <div className="call-stats-grid">
         <div><small>Latency</small><strong>{stats.rttMs !== null ? `${stats.rttMs} ms` : '—'}</strong></div>
+        <div><small>Route</small><strong>{stats.route || '—'}</strong></div>
         <div><small>Video</small><strong>{stats.resolution ? `${stats.resolution}${stats.fps ? ` @ ${stats.fps}fps` : ''}` : 'Audio'}</strong></div>
         <div><small>Received</small><strong>{stats.recvResolution || '—'}</strong></div>
         <div><small>Bitrate</small><strong>{stats.bitrateKbps !== null ? `${stats.bitrateKbps} kbps` : '—'}</strong></div>
