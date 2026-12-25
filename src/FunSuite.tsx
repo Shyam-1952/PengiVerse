@@ -239,6 +239,7 @@ export function WatchTogetherModal({
     e.preventDefault()
     const clean = urlInput.trim()
     if (!clean) return
+    if (!/^https?:\/\//i.test(clean) && !/^watch_drive:[A-Za-z0-9_-]+$/.test(clean)) return
     setYtApiFallback(false)
     onSync('load', { url: clean, time: 0 })
   }

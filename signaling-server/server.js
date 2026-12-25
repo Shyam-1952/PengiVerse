@@ -114,7 +114,7 @@ const checkWindowLimit = (map, key, maxCount, windowMs, record = false) => {
 
 const recordAuthFailure = (ip, accountId) => {
   if (ip) checkWindowLimit(authFailIpMap, ip, 9999, AUTH_LOCKOUT_WINDOW_MS, true)
-  if (accountId) checkWindowLimit(authFailAccountMap, accountId, 9999, AUTH_LOCKOUT_WINDOW_MS, true)
+  if (ip && accountId) checkWindowLimit(authFailAccountMap, `${ip}|${accountId}`, 9999, AUTH_LOCKOUT_WINDOW_MS, true)
 }
 
 const isAuthLockedOut = (ip, accountId) => {
@@ -122,8 +122,8 @@ const isAuthLockedOut = (ip, accountId) => {
     const ipCheck = checkWindowLimit(authFailIpMap, ip, AUTH_MAX_FAILS_IP, AUTH_LOCKOUT_WINDOW_MS, false)
     if (!ipCheck.allowed) return ipCheck
   }
-  if (accountId) {
-    const acctCheck = checkWindowLimit(authFailAccountMap, accountId, AUTH_MAX_FAILS_ACCOUNT, AUTH_LOCKOUT_WINDOW_MS, false)
+  if (ip && accountId) {
+    const acctCheck = checkWindowLimit(authFailAccountMap, `${ip}|${accountId}`, AUTH_MAX_FAILS_ACCOUNT, AUTH_LOCKOUT_WINDOW_MS, false)
     if (!acctCheck.allowed) return acctCheck
   }
   return { allowed: true, retryAfterSec: 0 }
@@ -855,10 +855,12 @@ const verifySessionToken = token => {
 const STREAM_TOKEN_TTL_MS = 2 * 60 * 60 * 1000
 
 const createStreamToken = (username, fileId) => {
+  const pv = profiles[username]?.passwordChangedAt || 0
   const payload = Buffer.from(JSON.stringify({
     purpose: 'watch_stream',
     user: username,
     fileId,
+    pv,
     exp: Date.now() + STREAM_TOKEN_TTL_MS,
   })).toString('base64url')
   const signature = crypto.createHmac('sha256', sessionSecret).update(payload).digest('base64url')
@@ -884,6 +886,8 @@ const verifyStreamToken = (token, expectedFileId) => {
       typeof parsed.exp !== 'number' ||
       parsed.exp <= Date.now()
     ) return null
+    const minPv = profiles[parsed.user]?.passwordChangedAt || 0
+    if ((parsed.pv || 0) < minPv) return null
     return { user: parsed.user, role: accounts[parsed.user].role }
   } catch {
     return null
@@ -1015,6 +1019,7 @@ const setSecurityHeaders = res => {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-site')
   res.setHeader('Permissions-Policy', 'geolocation=(), payment=(), usb=()')
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'")
 }
 
 const setCorsHeaders = (req, res) => {
@@ -2013,8 +2018,19 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === 'DELETE') {
         try {
+          if (drive.isEnabled()) {
+            const matches = await drive.findAllMediaByPengiverseId(mediaId)
+            const foreign = matches.some(f => f?.appProperties?.owner && f.appProperties.owner !== session.user)
+            if (foreign) {
+              sendJson(res, 403, { error: 'You can only delete media you sent.' })
+              return
+            }
+          }
           const result = await drive.deleteMedia(mediaId)
-          drive.mutateMessage(mediaId, item => ({ ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() })).catch(() => undefined)
+          drive.mutateMessage(mediaId, item => {
+            if (item.from !== session.user) return null
+            return { ...item, deleted: true, payload: null, meta: null, editedAt: Date.now() }
+          }).catch(() => undefined)
           sendToUser(partnerOf(session.user), { type: 'message_delete', from: session.user, id: mediaId })
           sendToUser(session.user, { type: 'message_delete', from: session.user, id: mediaId })
           sendJson(res, 200, { ok: true, id: mediaId, ...result })
@@ -2137,7 +2153,7 @@ wss.on('connection', (socket, req) => {
         return
       }
       clearTimeout(authTimer)
-      if (validPassword) authFailAccountMap.delete(accountId)
+      if (validPassword) authFailAccountMap.delete(`${clientIp}|${accountId}`)
       if (user && user !== accountId) {
         removeUserSocket(user, socket)
         cleanupSocketFromCalls(socket, user)
@@ -2352,7 +2368,28 @@ wss.on('connection', (socket, req) => {
       return
     }
 
-    if (message.type === 'watch_sync' || message.type === 'game_event' || message.type === 'doodle_stroke' || message.type === 'watch_react') {
+    if (message.type === 'watch_sync') {
+      const action = ['load', 'play', 'pause', 'seek'].includes(message.action) ? message.action : null
+      if (!action) return
+      const payload = { type: 'watch_sync', from: user, to: partnerOf(user), action }
+      if (typeof message.time === 'number' && Number.isFinite(message.time) && message.time >= 0) payload.time = message.time
+      if (typeof message.url === 'string') {
+        const cleanUrl = message.url.trim()
+        if (cleanUrl === '' || /^(https?:\/\/|watch_drive:[A-Za-z0-9_-]+$)/i.test(cleanUrl)) {
+          if (cleanUrl.length <= 2000) payload.url = cleanUrl
+        }
+      }
+      sendToUser(partnerOf(user), payload)
+      return
+    }
+
+    if (message.type === 'watch_react') {
+      if (typeof message.emoji !== 'string' || !message.emoji || message.emoji.length > 16) return
+      sendToUser(partnerOf(user), { type: 'watch_react', from: user, to: partnerOf(user), emoji: message.emoji })
+      return
+    }
+
+    if (message.type === 'game_event' || message.type === 'doodle_stroke') {
       sendToUser(partnerOf(user), { ...message, from: user, to: partnerOf(user) })
       return
     }
@@ -2500,11 +2537,19 @@ wss.on('connection', (socket, req) => {
       }
       if (message.to !== partnerOf(user)) return
       const call = findCallForSocket(message.callId, socket, user)
+      const outbound = message.type === 'call_media_state'
+        ? { type: 'call_media_state', from: user, callId: call?.callId, micMuted: Boolean(message.micMuted) }
+        : {
+            type: message.type,
+            from: user,
+            callId: call?.callId,
+            ...(message.type === 'recording_started' && ['remote', 'local', 'both'].includes(message.mode) ? { mode: message.mode } : {}),
+          }
       if (call && call.state === 'answered') {
         const peerSock = socket === call.callerSocket ? call.calleeSocket : call.callerSocket
-        if (peerSock?.readyState === 1) send(peerSock, { ...message, from: user, callId: call.callId })
+        if (peerSock?.readyState === 1) send(peerSock, outbound)
       } else {
-        sendToUser(partnerOf(user), { ...message, from: user })
+        sendToUser(partnerOf(user), outbound)
       }
       return
     }

@@ -559,7 +559,7 @@ function App() {
   const tabVisibleRef = useRef(tabVisible)
   tabVisibleRef.current = tabVisible
   const serverIceServersRef = useRef<RTCIceServer[]>([])
-  const streamTokenCacheRef = useRef<Map<string, string>>(new Map())
+  const streamTokenCacheRef = useRef<Map<string, { token: string; fetchedAt: number }>>(new Map())
   const fetchingStreamTokenRef = useRef<Set<string>>(new Set())
   const [streamTokenVersion, setStreamTokenVersion] = useState(0)
   const [showDoodle, setShowDoodle] = useState(false)
@@ -762,7 +762,7 @@ function App() {
         if (!r.ok) throw new Error(d?.error || 'Could not load Watch_Together videos')
         if (Array.isArray(d?.videos)) {
           for (const v of d.videos) {
-            if (v?.id && v?.streamToken) streamTokenCacheRef.current.set(v.id, v.streamToken)
+            if (v?.id && v?.streamToken) streamTokenCacheRef.current.set(v.id, { token: v.streamToken, fetchedAt: Date.now() })
           }
           setWatchDriveVideos(d.videos)
         }
@@ -2506,7 +2506,13 @@ function App() {
       }
       pendingOutboxRef.current.push({ id, text, sentAt, time, replyTo: currentReply, expiresAt })
       setMessages(current => [...current, pendingMsg])
-      saveMessage(pendingMsg).catch(() => undefined)
+      if (localKeyRef.current) {
+        encryptText(text, localKeyRef.current)
+          .then(lp => saveMessage({ ...pendingMsg, text: 'Encrypted message', localCipher: lp.cipher, localIv: lp.iv }))
+          .catch(() => saveMessage({ ...pendingMsg, text: 'Encrypted message' }))
+      } else {
+        saveMessage({ ...pendingMsg, text: 'Encrypted message' }).catch(() => undefined)
+      }
       setReplyTarget(null)
       setDraft('')
       setDeliveryError('Offline — queued and will send automatically when reconnected.')
@@ -2608,7 +2614,13 @@ function App() {
       const pendingMsg: Message = { id, sender: user.username, senderId: user.username, text, time, sentAt, encrypted: false, status: 'pending' }
       pendingOutboxRef.current.push({ id, text, sentAt, time })
       setMessages(current => [...current, pendingMsg])
-      saveMessage(pendingMsg).catch(() => undefined)
+      if (localKeyRef.current) {
+        encryptText(text, localKeyRef.current)
+          .then(lp => saveMessage({ ...pendingMsg, text: 'Encrypted message', localCipher: lp.cipher, localIv: lp.iv }))
+          .catch(() => saveMessage({ ...pendingMsg, text: 'Encrypted message' }))
+      } else {
+        saveMessage({ ...pendingMsg, text: 'Encrypted message' }).catch(() => undefined)
+      }
       return
     }
     try {
@@ -2628,7 +2640,16 @@ function App() {
         driveStored: useVault || usePassphrase,
       }
       setMessages(current => [...current, message])
-      await saveMessage({ ...message, text: localKeyRef.current ? 'Encrypted message' : text })
+      if (localKeyRef.current) {
+        try {
+          const lp = await encryptText(text, localKeyRef.current)
+          await saveMessage({ ...message, text: 'Encrypted message', localCipher: lp.cipher, localIv: lp.iv })
+        } catch {
+          await saveMessage({ ...message, text: 'Encrypted message' })
+        }
+      } else {
+        await saveMessage({ ...message, text: 'Encrypted message' })
+      }
       signalingRef.current.send(JSON.stringify({ type: 'message', id: message.id, to: partnerOfUser(user.username), payload, encScheme: activeEncScheme, time: message.time, sentAt }))
     } catch { /* ignore */ }
   }
@@ -3025,7 +3046,10 @@ function App() {
     if (!url.startsWith('watch_drive:')) return url
     const fileId = url.slice('watch_drive:'.length)
     if (!fileId || !apiBaseRef.current || !sessionTokenRef.current) return ''
-    const cached = streamTokenCacheRef.current.get(fileId) || watchDriveVideos.find(v => v.id === fileId)?.streamToken
+    const cachedEntry = streamTokenCacheRef.current.get(fileId)
+    const fallbackTok = watchDriveVideos.find(v => v.id === fileId)?.streamToken
+    const isFresh = cachedEntry && (Date.now() - cachedEntry.fetchedAt < 90 * 60 * 1000)
+    const cached = isFresh ? cachedEntry.token : (!cachedEntry ? fallbackTok : '')
     if (cached) {
       return `${apiBaseRef.current}/api/watch/stream/${encodeURIComponent(fileId)}?token=${encodeURIComponent(cached)}`
     }
@@ -3037,7 +3061,7 @@ function App() {
         .then(r => r.ok ? r.json() : null)
         .then(d => {
           if (d?.streamToken) {
-            streamTokenCacheRef.current.set(fileId, d.streamToken)
+            streamTokenCacheRef.current.set(fileId, { token: d.streamToken, fetchedAt: Date.now() })
             setStreamTokenVersion(v => v + 1)
           }
         })
@@ -3059,7 +3083,7 @@ function App() {
       if (!res.ok) throw new Error(data?.error || 'Could not load Watch_Together videos')
       const list = Array.isArray(data?.videos) ? data.videos : []
       for (const v of list) {
-        if (v?.id && v?.streamToken) streamTokenCacheRef.current.set(v.id, v.streamToken)
+        if (v?.id && v?.streamToken) streamTokenCacheRef.current.set(v.id, { token: v.streamToken, fetchedAt: Date.now() })
       }
       setWatchDriveVideos(list)
     } catch (err) {
@@ -3090,7 +3114,7 @@ function App() {
       try { parsed = JSON.parse(xhr.responseText || '{}') } catch { /* ignore */ }
       if (xhr.status >= 200 && xhr.status < 300 && parsed?.video) {
         if (parsed.video.id && parsed.video.streamToken) {
-          streamTokenCacheRef.current.set(parsed.video.id, parsed.video.streamToken)
+          streamTokenCacheRef.current.set(parsed.video.id, { token: parsed.video.streamToken, fetchedAt: Date.now() })
         }
         setWatchDriveVideos(prev => [parsed.video, ...prev.filter(v => v.id !== parsed.video.id)])
       } else {
@@ -3552,12 +3576,6 @@ function App() {
     const next = { ...preferences, ...patch }
     setPreferences(next)
     if (sessionTokenRef.current && apiBaseRef.current) {
-      fetch(`${apiBaseRef.current}/api/sessions`, {
-        headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
-      })
-        .then(r => r.ok ? r.json() : null)
-        .then(d => { if (Array.isArray(d?.sessions)) setActiveSessions(d.sessions) })
-        .catch(() => undefined)
       fetch(`${apiBaseRef.current}/api/profile`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${sessionTokenRef.current}`, 'Content-Type': 'application/json' },
